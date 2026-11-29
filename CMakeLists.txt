@@ -14,6 +14,7 @@ if(MSVC)
 endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
 
 add_executable(AbdullahTool
     main.cpp
@@ -31,4 +32,6 @@ target_link_libraries(AbdullahTool PRIVATE
     Qt6::Core 
     Qt6::Gui 
     Qt6::Widgets
+    Qt6::Network
+    ws2_32
 )
