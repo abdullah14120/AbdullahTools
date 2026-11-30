@@ -9,6 +9,7 @@
 #include <QWidget>
 #include <QVBoxLayout>
 #include "ai_repair_agent.h"
+#include "runtime_manager.h"
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QStackedWidget>
