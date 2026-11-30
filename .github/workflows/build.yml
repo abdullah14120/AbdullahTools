@@ -72,13 +72,24 @@ jobs:
         if (-not $exePath) { throw "AbdullahTool.exe not found!" }
         Copy-Item $exePath -Destination "dist/" -Force
 
-        # جلب مكتبات تشغيل Qt 6
-        $qtBin = Join-Path $env:Qt6_DIR "bin\windeployqt.exe"
-        if (-not (Test-Path $qtBin)) {
+        # جلب مكتبات تشغيل Qt 6 بأمان (عبر PATH أو المتغيرات أو البحث المباشر)
+        $qtBin = (Get-Command windeployqt.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+        if (-not $qtBin -and $env:Qt6_DIR) {
+            $candidate = Join-Path $env:Qt6_DIR "bin\windeployqt.exe"
+            if (Test-Path $candidate) { $qtBin = $candidate }
+        }
+        if (-not $qtBin -and $env:QT_ROOT_DIR) {
+            $candidate = Join-Path $env:QT_ROOT_DIR "bin\windeployqt.exe"
+            if (Test-Path $candidate) { $qtBin = $candidate }
+        }
+        if (-not $qtBin) {
             $qtBin = (Get-ChildItem -Path "D:\a" -Recurse -Filter "windeployqt.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName)
         }
         if ($qtBin -and (Test-Path $qtBin)) {
+            Write-Host "Using windeployqt: $qtBin"
             & $qtBin --release --no-translations dist/AbdullahTool.exe
+        } else {
+            throw "windeployqt.exe not found!"
         }
 
         # نسخ سكربت فهرسة اللودرات
