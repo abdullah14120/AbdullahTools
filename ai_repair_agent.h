@@ -9,6 +9,7 @@
 #include <QComboBox>
 #include <QPushButton>
 #include <QTextEdit>
+#include <QTextCursor>
 #include <QCheckBox>
 #include <QMessageBox>
 #include <QSettings>
@@ -20,6 +21,7 @@
 #include <QAbstractNativeEventFilter>
 #include <QDateTime>
 #include <QRegularExpression>
+#include <QUrl>
 #include <QNetworkAccessManager>
 #include <QNetworkRequest>
 #include <QNetworkReply>
@@ -60,8 +62,6 @@ private:
 };
 
 class AiRepairAgentPage : public QWidget {
-    Q_OBJECT
-
 public:
     using LogCallback = std::function<void(const QString&, const QString&)>;
 
@@ -244,7 +244,7 @@ private:
         chatView = new QTextEdit(card);
         chatView->setReadOnly(true);
         chatView->document()->setDocumentMargin(12);
-        chatView->setStyleSheet(R"(
+        chatView->setStyleSheet(R"CSS(
             QTextEdit {
                 background-color: #131314;
                 color: #E3E3E3;
@@ -254,7 +254,7 @@ private:
                 font-size: 13px;
                 padding: 0px;
             }
-        )");
+        )CSS");
         layout->addWidget(chatView, 1);
 
         // 5. بطاقة الموافقة الأمنية
@@ -354,7 +354,7 @@ private:
     void setupUsbHotPlugDetection() {
         m_plugDebounceTimer = new QTimer(this);
         m_plugDebounceTimer->setSingleShot(true);
-        m_plugDebounceTimer->setInterval(1500); // انتظار 1.5 ثانية لاكتمال تعريف الويندوز للمنفذ
+        m_plugDebounceTimer->setInterval(1500);
         connect(m_plugDebounceTimer, &QTimer::timeout, this, &AiRepairAgentPage::runAsyncHotPlugScan);
 
         m_usbWatcher = new UsbHotPlugWatcher([this]() {
@@ -367,7 +367,6 @@ private:
             QCoreApplication::instance()->installNativeEventFilter(m_usbWatcher);
         }
 
-        // فحص أولي غير محجوب عند فتح الأداة
         QTimer::singleShot(1200, this, &AiRepairAgentPage::runAsyncHotPlugScan);
     }
 
@@ -376,7 +375,7 @@ private:
         if (m_bgScanRunning) return;
         m_bgScanRunning = true;
 
-        QString psScript = R"(
+        QString psScript = R"PS(
 $items = Get-CimInstance Win32_PnPEntity | Where-Object {
     $_.PNPClass -in @('Ports','Modem','WPD','AndroidUsbDeviceClass','USBDevice') -or
     $_.Name -match 'COM\d+|MTP|ADB|Fastboot|Qualcomm|9008|MediaTek|MTK|PreLoader|BROM|Samsung|Vivo|Xiaomi|Android|Spreadtrum|Unisoc'
@@ -385,7 +384,7 @@ foreach ($d in $items) {
     $cls = if ($d.PNPClass) { $d.PNPClass } else { 'USB' }
     Write-Output "$cls|$($d.Name)|$($d.DeviceID)|ERR=$($d.ConfigManagerErrorCode)"
 }
-)";
+)PS";
         QProcess *proc = new QProcess(this);
         connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [=](int, QProcess::ExitStatus) {
             m_bgScanRunning = false;
@@ -396,7 +395,6 @@ foreach ($d in $items) {
             QStringList phoneLines;
             for (const QString &line : raw.split('\n', Qt::SkipEmptyParts)) {
                 QString l = line.trimmed();
-                // تجاهل منافذ COM الأساسية للوحة الأم (ACPI/PNP0501)
                 if (l.contains("ACPI\\PNP0501", Qt::CaseInsensitive)) continue;
                 phoneLines << l;
 
@@ -580,7 +578,7 @@ foreach ($d in $items) {
             decls.append(fn);
         }
 
-        // 3. أداة فحص وتصنيف منافذ COM USB بذكاء (آمنة مع EDL/BROM وتقرأ AT للمودم)
+        // 3. أداة فحص وتصنيف منافذ COM USB بذكاء
         {
             QJsonObject fn;
             fn["name"] = "probe_com_port_info";
@@ -669,8 +667,8 @@ foreach ($d in $items) {
             "لديك وصول مباشر لـ 7 أدوات فحص وإصلاح تغطي جميع أوضاع الاتصال: MTP (WPD)، COM USB (Modem / AT / EDL 9008 / MTK BROM / Preloader / Unisoc)، ADB، و Fastboot.\n"
             "قواعد العمل الصارمة:\n"
             "1. ابدأ دائماً بفحص الوضع الحقيقي للجهاز عبر `scan_device_interfaces`.\n"
-            "2. إذا وجدت جهازاً في وضع **MTP** فاستدعِ فوراً `inspect_mtp_device` لمعرفة الموديل وحالة قفل الشاشة، وتحقق إن كان يفتح منفذ **COM Modem** مرافقاً لاستدعاء `probe_com_port_info` وقراءة بياناته الكاملة (مثل AT+DEVCONINFO).\n"
-            "3. إذا وجدت منفذ **COM USB** فاستدعِ `probe_com_port_info` أولاً؛ وإياك أن ترسل أوامر AT لمنافذ EDL 9008 أو MTK BROM الثنائية.\n"
+            "2. إذا وجدت جهازاً في وضع MTP فاستدعِ فوراً `inspect_mtp_device` لمعرفة الموديل وحالة قفل الشاشة، وتحقق إن كان يفتح منفذ COM Modem مرافقاً لاستدعاء `probe_com_port_info` وقراءة بياناته الكاملة (مثل AT+DEVCONINFO).\n"
+            "3. إذا وجدت منفذ COM USB فاستدعِ `probe_com_port_info` أولاً؛ وإياك أن ترسل أوامر AT لمنافذ EDL 9008 أو MTK BROM الثنائية.\n"
             "4. إذا كان العطل قابلاً للإصلاح بالأوامر (في ADB أو Fastboot أو Modem AT أو إعادة تشغيل تعريف معلق)، نفّذ خطوات الإصلاح المتدرجة ثم أعد الفحص للتأكد من نجاح الإصلاح.\n"
             "5. إذا كان الهاتف في وضع MTP نقي مقفل بدون COM أو ADB، وضّح بدقة ما تمت قراءته وحدود وضع MTP، واشرح للمستخدم الخطوة العملية للتبديل لوضع ADB أو Fastboot أو EDL/BROM.\n"
             "6. قدم تقريرك النهائي بالعربية بشكل منظم: [الوضع المكتشف]، [بيانات الجهاز]، [السبب الجذري]، [الإصلاح المنفذ أو الخطوة التالية].";
@@ -940,20 +938,20 @@ foreach ($d in $items) {
         report += "=== 1. ADB DEVICES ===\n" + execProcessSync(m_adbPath, {"devices", "-l"}, 5000) + "\n\n";
         report += "=== 2. FASTBOOT DEVICES ===\n" + execProcessSync(getFastbootPath(), {"devices"}, 5000) + "\n\n";
         report += "=== 3. MTP (WPD) + COM USB + BROM / EDL / MODEM ===\n";
-        QString psScript = R"(
+        QString psScript = R"PS(
 Get-CimInstance Win32_PnPEntity | Where-Object {
     ($_.PNPClass -in @('Ports','Modem','WPD','AndroidUsbDeviceClass','USBDevice') -or
      $_.Name -match 'COM\d+|MTP|ADB|Fastboot|Qualcomm|9008|MediaTek|MTK|PreLoader|BROM|Samsung|Vivo|Xiaomi|Android|Spreadtrum|Unisoc' -or
      $_.ConfigManagerErrorCode -ne 0) -and ($_.DeviceID -notmatch 'ACPI\\PNP0501')
 } | Select-Object PNPClass, Name, Manufacturer, Status, ConfigManagerErrorCode, DeviceID | Format-List | Out-String -Width 200
-)";
+)PS";
         report += execProcessSync("powershell", {"-NoProfile", "-Command", psScript}, 10000);
         return report;
     }
 
     // --- 2. فحص وضع MTP (WPD) بالتفصيل + التحقق من إمكانية الوصول للتخزين ومنفذ COM المرافق ---
     QString execInspectMtpDevices() {
-        QString psScript = R"(
+        QString psScript = R"PS(
 Write-Output '--- [WPD / MTP DEVICES] ---'
 $wpd = Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPClass -eq 'WPD' -or $_.Name -match 'MTP' }
 if (-not $wpd) {
@@ -994,20 +992,20 @@ if ($coms) {
 } else {
     Write-Output 'NO_PAIRED_COM_PORT'
 }
-)";
+)PS";
         return execProcessSync("powershell", {"-NoProfile", "-Command", psScript}, 10000);
     }
 
     // --- 3. فحص وتصنيف منافذ COM USB وقراءة معلومات AT الآمنة لمنافذ المودم فقط ---
     QString execProbeComUsbPorts() {
-        QString psScript = R"(
+        QString psScript = R"PS(
 $ports = Get-CimInstance Win32_PnPEntity | Where-Object {
     ($_.PNPClass -in @('Ports','Modem') -or $_.Name -match '\(COM\d+\)') -and ($_.DeviceID -notmatch 'ACPI\\PNP0501')
 }
 foreach ($p in $ports) {
     Write-Output "$($p.Name)|$($p.DeviceID)|$($p.Status)|ERR=$($p.ConfigManagerErrorCode)"
 }
-)";
+)PS";
         QString raw = execProcessSync("powershell", {"-NoProfile", "-Command", psScript}, 8000);
         if (raw.isEmpty() || raw.startsWith("(ExitCode=")) {
             return "NO_USB_COM_PORTS_DETECTED";
