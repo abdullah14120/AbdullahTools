@@ -8,8 +8,10 @@
 #include <QMainWindow>
 #include <QWidget>
 #include <QVBoxLayout>
-#include "ai_repair_agent.h"
 #include "runtime_manager.h"
+#include "ai_repair_agent.h"
+#include "mtk_edl_lab_page.h"
+#include "uad_debloater_page.h"
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QStackedWidget>
