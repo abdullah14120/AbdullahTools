@@ -365,11 +365,7 @@ static QString getMachineHWID() {
 }
 
 static QString getAdbExecutablePath() {
-    QString localAdb = QCoreApplication::applicationDirPath() + "/platform-tools/adb.exe";
-    if (QFile::exists(localAdb)) {
-        return localAdb;
-    }
-    return "platform-tools/adb.exe";
+    return LabRuntimeManager::instance().adbExe();
 }
 
 // ============================================================================
@@ -775,11 +771,13 @@ public:
 
         pagesStack->addWidget(createWhatsAppHubPage());         // 7: مدير ونقل الواتساب الشامل
 
-pagesStack->addWidget(new AiRepairAgentPage(
-    getAdbExecutablePath(),
-    [this](const QString &msg, const QString &lvl) { appendLog(msg, lvl); },
-    this
-)); // 8: مهندس الصيانة والذكاء الاصطناعي
+LabRuntimeManager::instance().ensureWorkspaces();
+        auto mainLogger = [this](const QString &msg, const QString &lvl) { appendLog(msg, lvl); };
+
+        pagesStack->addWidget(new AiRepairAgentPage(getAdbExecutablePath(), mainLogger, this)); // 8: مهندس الصيانة الذكي
+        pagesStack->addWidget(new MtkEdlLabPage(mainLogger, this));                             // 9: مختبر المعالجات والروم
+        pagesStack->addWidget(new UadDebloaterPage(mainLogger, this));                          // 10: منظف حزم النظام UAD
+        pagesStack->addWidget(new RuntimeCenterPage(mainLogger, this));                         // 11: مركز البيئات والمحركات
 
         workAreaLayout->addWidget(pagesStack, 3);
         workAreaLayout->addWidget(createConsolePanel(), 2);
@@ -960,7 +958,10 @@ private:
             {"📡  الربط اللاسلكي والشاشة", 5},
             {"🌐  التطبيق الوسيط (Wi-Fi Bridge)", 6},
             {"💬  مدير ونقل الواتساب الشامل", 7},
-            {"🤖  مهندس الصيانة الذكي (AI Repair)", 8}
+            {"🤖  مهندس الصيانة الذكي (AI Lab)", 8},
+            {"🔬  مختبر المعالجات والروم (MTK/EDL)", 9},
+            {"🛡️  منظّف حزم النظام (UAD-NG)", 10},
+            {"⚙️  مركز البيئات والمحركات", 11}
         };
 
         for (const auto &item : items) {
@@ -2134,10 +2135,11 @@ private:
         QString scrcpyExe;
 
         QStringList possiblePaths = {
-            appDir + "/scrcpy/scrcpy.exe",
-            appDir + "/platform-tools/scrcpy.exe",
-            appDir + "/scrcpy.exe"
-        };
+        appDir + "/Binaries/scrcpy/scrcpy.exe",
+        appDir + "/scrcpy/scrcpy.exe",
+        appDir + "/platform-tools/scrcpy.exe",
+        appDir + "/scrcpy.exe"
+    };
 
         for (const QString &p : possiblePaths) {
             if (QFile::exists(p)) {
@@ -3057,10 +3059,10 @@ private:
             }
         }
 
-        // البديل: التشغيل عبر Python المثبت على النظام
-        programOut = "python";
-        baseArgsOut = {"-m", moduleName};
-        return true;
+       // التشغيل عبر بيئة Python المحمولة في Runtime/python (أو بايثون النظام)
+    programOut = LabRuntimeManager::instance().pythonExe();
+    baseArgsOut = {"-m", moduleName};
+    return true;
     }
 
     // --- واجهة الصفحة 7 ---
