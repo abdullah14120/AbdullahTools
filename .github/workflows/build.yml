@@ -170,27 +170,31 @@ jobs:
               --output "dist/Runtime/jre"
         Write-Host "✔ Built portable minimal JRE in dist/Runtime/jre"
 
-    - name: 10. تجهيز بيئة Python المحمولة ودمج محركات MTKClient و Payload Dumper و EDL والواتساب
+    - name: 10. تجهيز بيئة Python المحمولة ومزامنة كل المكتبات و libusb و UsbDk
       shell: pwsh
       run: |
-        # أ) تحميل Python 3.12 Embeddable المحمولة وتفعيل pip و site-packages بداخلها
+        # أ) تحميل Python 3.12 Embeddable المحمولة وتفعيل site-packages ومسارات المحركات
         Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.12.7/python-3.12.7-embed-amd64.zip" -OutFile "py_embed.zip"
         Expand-Archive -Path "py_embed.zip" -DestinationPath "dist/Runtime/python" -Force
 
         $pthFile = "dist/Runtime/python/python312._pth"
-        $pthContent = Get-Content $pthFile -Raw
-        $pthContent = $pthContent -replace "#import site", "import site"
-        $pthContent += "`r`nLib\site-packages`r`n"
-        Set-Content -Path $pthFile -Value $pthContent -Encoding ASCII
+        $pthLines = @(
+          "python312.zip",
+          ".",
+          "Lib",
+          "Lib\site-packages",
+          "..\..\Engines\mtkclient",
+          "..\..\Engines\edl",
+          "..\..\Engines\payload_dumper",
+          "import site"
+        )
+        Set-Content -Path $pthFile -Value ($pthLines -join "`r`n") -Encoding ASCII
 
         Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile "get-pip.py"
-        & "dist/Runtime/python/python.exe" get-pip.py --no-warn-script-location
-
         $pyExe = "dist/Runtime/python/python.exe"
-        & $pyExe -m pip install --no-warn-script-location `
-            pyusb pycryptodome pycryptodomex pyserial protobuf colorama bsdiff4 lz4 zstandard fusepy mock
+        & $pyExe get-pip.py --no-warn-script-location
 
-        # ب) دمج mtkclient-main بالكامل (مع Tools و Loaders و WinFsp)
+        # ب) دمج المحركات أولاً لقراءة ملفات requirements.txt الخاصة بها
         $mtkZip = Get-ChildItem -Path "third_party" -Filter "mtkclient-main*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($mtkZip) {
             Expand-Archive -Path $mtkZip.FullName -DestinationPath "work_mtk" -Force
@@ -200,7 +204,6 @@ jobs:
             git clone --depth 1 https://github.com/bkerler/mtkclient.git dist/Engines/mtkclient
         }
 
-        # ج) دمج mtkclient-windows-installer
         $mtkInstZip = Get-ChildItem -Path "third_party" -Filter "*mtkclient-windows-installer*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($mtkInstZip) {
             Expand-Archive -Path $mtkInstZip.FullName -DestinationPath "work_mtk_inst" -Force
@@ -208,7 +211,6 @@ jobs:
             Copy-Item -Path "$instRoot/*" -Destination "dist/Engines/mtkclient_installer" -Recurse -Force
         }
 
-        # د) دمج payload_dumper-master
         $pdZip = Get-ChildItem -Path "third_party" -Filter "*payload_dumper*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($pdZip) {
             Expand-Archive -Path $pdZip.FullName -DestinationPath "work_pd" -Force
@@ -216,21 +218,59 @@ jobs:
             Copy-Item -Path "$pdRoot/*" -Destination "dist/Engines/payload_dumper" -Recurse -Force
         }
 
-        # هـ) تثبيت whatsapp_backup_tools داخل نفس البيئة المحمولة (إن وجد ملف .whl)
+        # ج) مزامنة وتثبيت كافة مكتبات Python المطلوبة بالكامل
+        & $pyExe -m pip install --no-warn-script-location --upgrade `
+            colorama pyusb libusb-package pycryptodome pycryptodomex pyserial `
+            protobuf bsdiff4 lz4 zstandard fusepy mock requests PySide6 shiboken6
+
+        if (Test-Path "dist/Engines/mtkclient/requirements.txt") {
+            & $pyExe -m pip install --no-warn-script-location -r "dist/Engines/mtkclient/requirements.txt"
+        }
+        if (Test-Path "dist/Engines/payload_dumper/requirements.txt") {
+            & $pyExe -m pip install --no-warn-script-location -r "dist/Engines/payload_dumper/requirements.txt"
+        }
+
+        # د) نسخ libusb-1.0.dll مباشرة بجانب python.exe لضمان عدم سقوط اتصال BROM/USB
+        $libusbDll = Get-ChildItem -Path "dist/Runtime/python/Lib/site-packages" -Recurse -Filter "libusb-1.0.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($libusbDll) {
+            Copy-Item $libusbDll.FullName -Destination "dist/Runtime/python/libusb-1.0.dll" -Force
+            Write-Host "✔ Copied libusb-1.0.dll into Runtime/python"
+        }
+
+        # هـ) إنشاء sitecustomize.py لحقن مسارات المحركات في كل تشغيل تلقائياً
+        $siteCust = @"
+import os, sys
+_base = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+for _sub in ("Engines/mtkclient", "Engines/edl", "Engines/payload_dumper"):
+    _p = os.path.normpath(os.path.join(_base, _sub))
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+"@
+        Set-Content -Path "dist/Runtime/python/Lib/site-packages/sitecustomize.py" -Value $siteCust -Encoding UTF8
+
+        # و) تحميل مثبت UsbDk الرسمي داخل Runtime/drivers لحل فصل وضع البروم بضغطة زر
+        try {
+            Invoke-WebRequest -Uri "https://github.com/daynix/UsbDk/releases/download/v1.00-22/UsbDk_1.0.22_x64.msi" `
+                              -OutFile "dist/Runtime/drivers/UsbDk_1.0.22_x64.msi" -UseBasicParsing
+            Write-Host "✔ Downloaded UsbDk_1.0.22_x64.msi"
+        } catch {
+            Write-Host "⚠ Could not download UsbDk MSI automatically"
+        }
+
+        # ز) تثبيت whatsapp_backup_tools (إن وجد ملف .whl)
         $whl = Get-ChildItem -Path "third_party" -Filter "whatsapp_backup_tools*.whl" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($whl) {
             & $pyExe -m pip install --no-warn-script-location "$($whl.FullName)"
-            Write-Host "✔ Installed whatsapp_backup_tools into portable Python runtime"
         }
 
-        # و) نسخ أي لودرات Qualcomm محلية وتوليد فهرس loaders_index.json تلقائياً
+        # ح) نسخ وفهرسة لودرات Qualcomm
         if (Test-Path "third_party/qualcomm_loaders") {
             Copy-Item -Path "third_party/qualcomm_loaders/*" -Destination "dist/DataFiles/Qualcomm_Loaders" -Recurse -Force
         }
         if (Test-Path "scripts/build_loaders_index.py") {
             & $pyExe "scripts/build_loaders_index.py" --dir "dist/DataFiles/Qualcomm_Loaders" --out "dist/DataFiles/loaders_index.json"
         }
-
+        
     - name: 11. رفع الحزمة الكاملة (AbdullahTool Lab Edition)
       uses: actions/upload-artifact@v4
       with:
