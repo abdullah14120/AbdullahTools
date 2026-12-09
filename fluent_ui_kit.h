@@ -34,6 +34,7 @@
 #include <QFont>
 #include <QDir>
 #include <QDateTime>
+#include <QRegularExpression>
 #include <functional>
 
 // ============================================================================
