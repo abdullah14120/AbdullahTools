@@ -219,11 +219,17 @@ jobs:
             Copy-Item -Path "$pdRoot/*" -Destination "dist/Engines/payload_dumper" -Recurse -Force
         }
 
-        # ج) تثبيت المكتبات الأساسية بصيغة Binary Wheels أولاً (لتفادي أي خطأ غياب Python.h)
+        # ج) تثبيت أدوات البناء الأساسية ثم المكتبات الجاهزة (Binary Wheels) أولاً
         & $pyExe -m pip install --no-warn-script-location --prefer-binary --upgrade `
-            colorama pyusb pycryptodome pycryptodomex pyserial `
-            protobuf lz4 zstandard fusepy mock requests PySide6 shiboken6
+            setuptools wheel colorama pyusb pycryptodome pycryptodomex pyserial `
+            protobuf lz4 zstandard mock requests PySide6 shiboken6
         if ($LASTEXITCODE -ne 0) { throw "Core Python dependencies installation failed!" }
+
+        # تثبيت fusepy (حزمة Python نقية بدون Wheel) مع تعطيل العزل لتوافقها مع python312._pth
+        & $pyExe -m pip install --no-warn-script-location --no-build-isolation fusepy
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "⚠ fusepy skipped (only needed for WinFsp mount)"
+        }
 
         # تثبيت الحزم الإضافية بأمان دون إفشال البناء إذا لم يتوفر Wheel جاهز لإحداها
         foreach ($optPkg in @("libusb-package", "bsdiff4")) {
