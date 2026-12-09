@@ -63,6 +63,7 @@ jobs:
           "dist/Workspaces/Reports",
           "dist/Workspaces/Extracted_Payloads",
           "dist/scripts",
+          "dist/Plugins",
           "dist/fonts"
         )
         foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
