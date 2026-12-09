@@ -221,10 +221,84 @@ public:
         extraPaths << QDir::toNativeSeparators(appDir() + "/Binaries");
         extraPaths << QDir::toNativeSeparators(QFileInfo(adbExe()).absolutePath());
 
+        QStringList pyPaths = {
+            QDir::toNativeSeparators(appDir() + "/Engines/mtkclient"),
+            QDir::toNativeSeparators(appDir() + "/Engines/edl"),
+            QDir::toNativeSeparators(appDir() + "/Engines/payload_dumper")
+        };
+        if (!env.value("PYTHONPATH").isEmpty()) pyPaths << env.value("PYTHONPATH");
+
         env.insert("PATH", extraPaths.join(";") + ";" + env.value("PATH"));
+        env.insert("PYTHONPATH", pyPaths.join(";"));
         env.insert("PYTHONUTF8", "1");
         env.insert("PYTHONIOENCODING", "utf-8");
+        env.insert("PYTHONUNBUFFERED", "1");
         return env;
+    }
+    
+    QString usbdkMsiPath() const {
+        QDir d(appDir() + "/Runtime/drivers");
+        QStringList msis = d.entryList(QStringList() << "*UsbDk*.msi", QDir::Files);
+        if (!msis.isEmpty()) return d.absoluteFilePath(msis.first());
+        return QString();
+    }
+
+    // ضمان تفعيل مسارات المحركات داخل Python Embeddable (python312._pth + sitecustomize.py)
+    void ensurePythonSiteReady() const {
+        QString pyDir = QFileInfo(pythonExe()).absolutePath();
+        if (!QDir(pyDir).exists()) return;
+
+        // 1. تحديث أي ملف python*._pth بجانب python.exe
+        QDir d(pyDir);
+        QStringList pthFiles = d.entryList(QStringList() << "python*._pth", QDir::Files);
+        for (const QString &pf : pthFiles) {
+            QString fullPth = d.absoluteFilePath(pf);
+            QFile f(fullPth);
+            if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                QString content = QString::fromUtf8(f.readAll());
+                f.close();
+                bool changed = false;
+                if (content.contains("#import site")) {
+                    content.replace("#import site", "import site");
+                    changed = true;
+                }
+                const QStringList requiredEntries = {
+                    ".",
+                    "Lib\\site-packages",
+                    "..\\..\\Engines\\mtkclient",
+                    "..\\..\\Engines\\edl",
+                    "..\\..\\Engines\\payload_dumper"
+                };
+                for (const QString &entry : requiredEntries) {
+                    if (!content.contains(entry, Qt::CaseInsensitive)) {
+                        content.prepend(entry + "\r\n");
+                        changed = true;
+                    }
+                }
+                if (changed && f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
+                    f.write(content.toUtf8());
+                    f.close();
+                }
+            }
+        }
+
+        // 2. إنشاء sitecustomize.py داخل Lib/site-packages
+        QString spDir = pyDir + "/Lib/site-packages";
+        if (QDir(spDir).exists()) {
+            QFile sc(spDir + "/sitecustomize.py");
+            if (!sc.exists() && sc.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                QString code = QString(
+                    "import os, sys\n"
+                    "for p in [r'%1', r'%2', r'%3']:\n"
+                    "    if os.path.isdir(p) and p not in sys.path:\n"
+                    "        sys.path.insert(0, p)\n"
+                ).arg(QDir::toNativeSeparators(appDir() + "/Engines/mtkclient"),
+                      QDir::toNativeSeparators(appDir() + "/Engines/edl"),
+                      QDir::toNativeSeparators(appDir() + "/Engines/payload_dumper"));
+                sc.write(code.toUtf8());
+                sc.close();
+            }
+        }
     }
 
     // مطابقة لودر Qualcomm تلقائياً بالـ HW_ID و PK_HASH (أو الموديل) من loaders_index.json
@@ -564,10 +638,11 @@ private:
         QString py = rm.pythonExe();
         logMsg("جاري تثبيت وتحديث حزم Python الأساسية للمحركات (pyusb, pycryptodome, protobuf, pyserial, colorama, bsdiff4)...", "INFO");
 
+rm.ensurePythonSiteReady();
         QStringList args = {
             "-m", "pip", "install", "--upgrade",
-            "pyusb", "pycryptodome", "pycryptodomex", "pyserial",
-            "protobuf", "colorama", "bsdiff4", "lz4", "zstandard", "fusepy"
+            "colorama", "pyusb", "libusb-package", "pycryptodome", "pycryptodomex",
+            "pyserial", "protobuf", "bsdiff4", "lz4", "zstandard", "fusepy", "mock", "requests"
         };
 
         QProcess *p = new QProcess(this);
