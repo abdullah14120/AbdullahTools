@@ -28,6 +28,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QDateTime>
+#include <QRegularExpression>
 #include <functional>
 
 struct PluginInputSpec {
@@ -419,6 +420,8 @@ private:
     QPushButton *m_runBtn = nullptr;
     QPushButton *m_installDepsBtn = nullptr;
     QPushButton *m_stopBtn = nullptr;
+    QLineEdit *m_quickPkgInput = nullptr;
+    QPushButton *m_quickPipBtn = nullptr;
 
     // مراجع الحقول الديناميكية المولّدة للإضافة المحددة حالياً
     struct BoundInputField {
@@ -437,6 +440,7 @@ private:
         m_statusBanner->setText(text);
         m_stopBtn->setEnabled(busy);
         m_runBtn->setEnabled(!busy && m_selectedIndex >= 0);
+        if (m_quickPipBtn) m_quickPipBtn->setEnabled(!busy);
         if (isError) {
             m_statusBanner->setStyleSheet("background-color: #3C1919; color: #F2B8B5; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
         } else if (busy) {
@@ -604,6 +608,39 @@ private:
         splitter->setSizes({290, 620});
         layout->addWidget(splitter, 1);
 
+// شريط التثبيت السريع للمكتبات (pip / .whl / .txt / .dll)
+        QFrame *quickLibBar = new QFrame(card);
+        quickLibBar->setStyleSheet("QFrame { background-color: #131314; border: 1px solid #282A2C; border-radius: 10px; }");
+        QHBoxLayout *libLay = new QHBoxLayout(quickLibBar);
+        libLay->setContentsMargins(12, 8, 12, 8);
+        libLay->setSpacing(8);
+
+        QLabel *libLbl = new QLabel("📦 تثبيت مكتبة ناقصة:", quickLibBar);
+        libLbl->setStyleSheet("color: #FCD34D; font-weight: bold; font-size: 12px; border: none;");
+
+        m_quickPkgInput = new QLineEdit(quickLibBar);
+        m_quickPkgInput->setPlaceholderText("اكتب اسم مكتبة Python أو أكثر (مثال: colorama pyserial capstone)...");
+        connect(m_quickPkgInput, &QLineEdit::returnPressed, this, [this]() { installQuickPythonPackage(); });
+
+        m_quickPipBtn = new QPushButton("⬇️ تثبيت (pip)", quickLibBar);
+        m_quickPipBtn->setProperty("class", "ActionBtn");
+        connect(m_quickPipBtn, &QPushButton::clicked, this, [this]() { installQuickPythonPackage(); });
+
+        QPushButton *whlBtn = new QPushButton("📄 ملف .whl / .txt", quickLibBar);
+        whlBtn->setProperty("class", "SecondaryBtn");
+        connect(whlBtn, &QPushButton::clicked, this, [this]() { installOfflineWheelOrReq(); });
+
+        QPushButton *dllBtn = new QPushButton("🧩 حقن .dll", quickLibBar);
+        dllBtn->setProperty("class", "SecondaryBtn");
+        connect(dllBtn, &QPushButton::clicked, this, [this]() { injectSharedDllFile(); });
+
+        libLay->addWidget(libLbl);
+        libLay->addWidget(m_quickPkgInput, 1);
+        libLay->addWidget(m_quickPipBtn);
+        libLay->addWidget(whlBtn);
+        libLay->addWidget(dllBtn);
+        layout->addWidget(quickLibBar);
+        
         outer->addWidget(card);
     }
 
@@ -848,7 +885,17 @@ private:
         connect(m_activeProc, &QProcess::readyReadStandardError, this, [this]() {
             if (!m_activeProc) return;
             QString err = QString::fromUtf8(m_activeProc->readAllStandardError()).trimmed();
-            for (const QString &l : err.split('\n', Qt::SkipEmptyParts)) logMsg(l.trimmed(), "WARN");
+            static const QRegularExpression modRx("No module named ['\"]([^'\"\\.]+)");
+            for (const QString &l : err.split('\n', Qt::SkipEmptyParts)) {
+                QString clean = l.trimmed();
+                logMsg(clean, "WARN");
+                QRegularExpressionMatch m = modRx.match(clean);
+                if (m.hasMatch() && m_quickPkgInput) {
+                    QString missingMod = m.captured(1);
+                    m_quickPkgInput->setText(missingMod);
+                    logMsg("💡 تم رصد مكتبة ناقصة (" + missingMod + ") وتجهيز اسمها في شريط التثبيت السريع بالأسفل — اضغط (تثبيت pip) مباشرة.", "WARN");
+                }
+            }
         });
 
         connect(m_activeProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
@@ -966,5 +1013,79 @@ print("=== Done ===")
 
         logMsg("✨ تم إنشاء الإضافة التجريبية في: " + dirPath, "SUCCESS");
         refreshPluginsList();
+    }
+    
+    void installQuickPythonPackage() {
+        if (m_activeProc && m_activeProc->state() != QProcess::NotRunning) {
+            QMessageBox::information(this, "قيد التنفيذ", "انتظر انتهاء العملية الجارية قبل تثبيت مكتبة جديدة.");
+            return;
+        }
+        QString raw = m_quickPkgInput->text().trimmed();
+        if (raw.isEmpty()) {
+            QMessageBox::warning(this, "تنبيه", "اكتب اسم المكتبة المطلوبة أولاً (مثال: colorama).");
+            return;
+        }
+
+        auto &rm = LabRuntimeManager::instance();
+        rm.ensurePythonSiteReady();
+        QStringList args = {"-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", "--no-build-isolation"};
+        args.append(QProcess::splitCommand(raw));
+
+        startAsyncProcess(rm.pythonExe(), args,
+                          QFileInfo(rm.pythonExe()).absolutePath(),
+                          "تثبيت مكتبة Python: " + raw);
+    }
+
+    void installOfflineWheelOrReq() {
+        if (m_activeProc && m_activeProc->state() != QProcess::NotRunning) {
+            QMessageBox::information(this, "قيد التنفيذ", "انتظر انتهاء العملية الجارية أولاً.");
+            return;
+        }
+        QString file = QFileDialog::getOpenFileName(
+            this, "اختر ملف مكتبة (.whl / .tar.gz / requirements.txt)",
+            "", "Python Packages (*.whl *.tar.gz *.txt);;All Files (*.*)");
+        if (file.isEmpty()) return;
+
+        auto &rm = LabRuntimeManager::instance();
+        rm.ensurePythonSiteReady();
+        QStringList args = {"-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", "--no-build-isolation"};
+        if (file.endsWith(".txt", Qt::CaseInsensitive)) {
+            args << "-r" << file;
+        } else {
+            args << file;
+        }
+
+        startAsyncProcess(rm.pythonExe(), args,
+                          QFileInfo(file).absolutePath(),
+                          "تثبيت محلي: " + QFileInfo(file).fileName());
+    }
+
+    void injectSharedDllFile() {
+        QString dllFile = QFileDialog::getOpenFileName(
+            this, "اختر ملف DLL لحقنه في بيئة الأداة",
+            "", "Dynamic Link Library (*.dll);;All Files (*.*)");
+        if (dllFile.isEmpty()) return;
+
+        auto &rm = LabRuntimeManager::instance();
+        QString fileName = QFileInfo(dllFile).fileName();
+        QStringList targets = {
+            QFileInfo(rm.pythonExe()).absolutePath() + "/" + fileName,
+            rm.appDir() + "/Binaries/" + fileName
+        };
+
+        int copied = 0;
+        for (const QString &dst : targets) {
+            QDir().mkpath(QFileInfo(dst).absolutePath());
+            if (QFile::exists(dst)) QFile::remove(dst);
+            if (QFile::copy(dllFile, dst)) copied++;
+        }
+
+        if (copied > 0) {
+            logMsg(QString("✔ تم حقن %1 في Runtime/python و Binaries بنجاح.").arg(fileName), "SUCCESS");
+            QMessageBox::information(this, "تم الحقن بنجاح",
+                QString("تم نسخ %1 إلى مجلدات التشغيل (Runtime/python و Binaries) وأصبح جاهزاً للاستخدام فوراً.").arg(fileName));
+        } else {
+            QMessageBox::warning(this, "فشل النسخ", "تعذر نسخ ملف الـ DLL إلى مجلدات الأداة.");
+        }
     }
 };
