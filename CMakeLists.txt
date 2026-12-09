@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(AbdullahTool VERSION 2.0 LANGUAGES CXX)
+project(AbdullahTool VERSION 3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,18 +8,22 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
-# ضمان قراءة النصوص العربية في MSVC بدون رموز غريبة
 if(MSVC)
     add_compile_options(/utf-8)
 endif()
 
+# تعريف QT_VERSION_MAJOR=6 المطلوب داخل ElaWidgetTools/CMakeLists.txt
+find_package(QT NAMES Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
+
+# دمج مكتبة ElaWidgetTools V3.0 مباشرة بدون بناء الأمثلة
+set(ELAWIDGETTOOLS_BUILD_STATIC_LIB OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/ElaWidgetTools/ElaWidgetTools)
 
 add_executable(AbdullahTool
     main.cpp
 )
 
-# إخفاء نافذة CMD السوداء عند تشغيل البرنامج على ويندوز
 if(MSVC)
     set_target_properties(AbdullahTool PROPERTIES
         WIN32_EXECUTABLE TRUE
@@ -27,10 +31,11 @@ if(MSVC)
     )
 endif()
 
-target_link_libraries(AbdullahTool PRIVATE 
-    Qt6::Core 
-    Qt6::Gui 
+target_link_libraries(AbdullahTool PRIVATE
+    Qt6::Core
+    Qt6::Gui
     Qt6::Widgets
     Qt6::Network
+    Ela::WidgetTools
     ws2_32
 )
