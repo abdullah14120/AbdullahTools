@@ -10,9 +10,12 @@
 #include <QTabWidget>
 #include <QLabel>
 #include <QLineEdit>
+#include <QCheckBox>
 #include <QPushButton>
 #include <QFileDialog>
 #include <QMessageBox>
+#include <QDesktopServices>
+#include <QUrl>
 #include <QProcess>
 #include <QDir>
 #include <QFile>
@@ -26,6 +29,7 @@ public:
 
     explicit MtkEdlLabPage(LogCallback logger, QWidget *parent = nullptr)
         : QWidget(parent), m_logger(std::move(logger)) {
+        LabRuntimeManager::instance().ensurePythonSiteReady();
         buildUi();
     }
 
@@ -39,10 +43,11 @@ private:
     QLabel *m_statusBanner = nullptr;
     QPushButton *m_stopBtn = nullptr;
 
-    // عناصر MediaTek
+    // عناصر MediaTek + ثبات وضع البروم
     QLineEdit *mtkCustomCmdInput = nullptr;
     QLineEdit *mtkPreloaderInput = nullptr;
     QLineEdit *mtkDaInput = nullptr;
+    QCheckBox *chkMtkCrashPl = nullptr;
 
     // عناصر Qualcomm EDL
     QLineEdit *edlHwidInput = nullptr;
@@ -86,19 +91,21 @@ private:
     }
 
     void launchAsyncProcess(const QString &program, const QStringList &args,
-                            const QString &workDir, const QString &taskTitle) {
+                            const QString &workDir, const QString &taskTitle,
+                            const QString &waitingHint = QString()) {
         if (m_activeProc && m_activeProc->state() != QProcess::NotRunning) {
             QMessageBox::information(this, "عملية قيد التنفيذ", "يوجد محرك يعمل حالياً في مختبر المعالجات. أوقفه أولاً أو انتظر انتهاءه.");
             return;
         }
 
+        LabRuntimeManager::instance().ensurePythonSiteReady();
         m_activeProc = new QProcess(this);
         m_activeProc->setProcessEnvironment(LabRuntimeManager::instance().buildEnhancedEnvironment());
         if (!workDir.isEmpty() && QDir(workDir).exists()) {
             m_activeProc->setWorkingDirectory(workDir);
         }
 
-        setStatus("⏳ جاري التنفيذ: " + taskTitle, true, false);
+        setStatus(waitingHint.isEmpty() ? ("⏳ جاري التنفيذ: " + taskTitle) : waitingHint, true, false);
         logMsg("تشغيل: " + program + " " + args.join(" "), "INFO");
 
         connect(m_activeProc, &QProcess::readyReadStandardOutput, this, [this]() {
@@ -159,7 +166,7 @@ private:
         hdr->addWidget(m_stopBtn);
         layout->addLayout(hdr);
 
-        m_statusBanner = new QLabel("● جاهز: اختر تبويب المعالج أو الأداة المطلوبة بالأسفل (تابع التفاصيل الحية في السجل السفلي).", card);
+        m_statusBanner = new QLabel("● جاهز: اضغط على العملية المطلوبة أولاً، ثم أوصل الهاتف وهو مطفأ مع الضغط على زري الصوت لمنع فصل وضع البروم.", card);
         m_statusBanner->setStyleSheet("background-color: #131314; color: #6DD58C; border: 1px solid #282A2C; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
         layout->addWidget(m_statusBanner);
 
@@ -195,16 +202,17 @@ private:
     }
 
     // =========================================================================
-    // 1. تبويب MediaTek (mtkclient)
+    // 1. تبويب MediaTek (mtkclient + حلول ثبات وضع البروم)
     // =========================================================================
     QStringList buildMtkBaseArgs(const QStringList &opArgs) const {
         auto &rm = LabRuntimeManager::instance();
         QStringList args;
-        args << rm.mtkScript();
+        args << "-u" << rm.mtkScript(); // -u يمنع تأخير المخرجات الحية في السجل
         QString pl = mtkPreloaderInput->text().trimmed();
         QString da = mtkDaInput->text().trimmed();
         if (!pl.isEmpty() && QFile::exists(pl)) args << "--preloader" << pl;
         if (!da.isEmpty() && QFile::exists(da)) args << "--loader" << da;
+        if (chkMtkCrashPl && chkMtkCrashPl->isChecked()) args << "--crash";
         args.append(opArgs);
         return args;
     }
@@ -221,19 +229,99 @@ private:
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (ans != QMessageBox::Yes) return;
         }
+        QString waitMsg = "⏳ بانتظار الهاتف في وضع BROM الآن (" + title + ") — أطفئ الهاتف واضغط زري الصوت معاً ثم وصّل الكابل فوراً!";
         launchAsyncProcess(rm.pythonExe(), buildMtkBaseArgs(opArgs),
-                           QFileInfo(rm.mtkScript()).absolutePath(), title);
+                           QFileInfo(rm.mtkScript()).absolutePath(), title, waitMsg);
+    }
+
+    // مزامنة جميع مكتبات Python و libusb-1.0.dll مباشرة من داخل التبويب
+    void syncAllMtkLibrariesNow() {
+        auto &rm = LabRuntimeManager::instance();
+        rm.ensurePythonSiteReady();
+        QString pyExe = rm.pythonExe();
+        QString pyDir = QFileInfo(pyExe).absolutePath();
+        QString reqFile = QFileInfo(rm.mtkScript()).absolutePath() + "/requirements.txt";
+
+        QString psScript = QString(R"PS(
+$py = '%1'
+$pyDir = '%2'
+$req = '%3'
+& $py -m pip install --no-warn-script-location --upgrade colorama pyusb libusb-package pycryptodome pycryptodomex pyserial protobuf bsdiff4 lz4 zstandard fusepy mock requests
+if (Test-Path $req) {
+    & $py -m pip install --no-warn-script-location -r $req
+}
+$dll = Get-ChildItem -Path (Join-Path $pyDir 'Lib\site-packages') -Recurse -Filter 'libusb-1.0.dll' -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($dll) {
+    Copy-Item $dll.FullName -Destination (Join-Path $pyDir 'libusb-1.0.dll') -Force
+    Write-Output 'OK: libusb-1.0.dll synced into Runtime/python'
+}
+)PS").arg(QDir::toNativeSeparators(pyExe).replace("'", "''"),
+          QDir::toNativeSeparators(pyDir).replace("'", "''"),
+          QDir::toNativeSeparators(reqFile).replace("'", "''"));
+
+        launchAsyncProcess("powershell", {"-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript},
+                           pyDir, "مزامنة جميع مكتبات Python و libusb لـ MTKClient");
+    }
+
+    // إصلاح فصل الهاتف في وضع البروم على ويندوز (طاقة USB + سجل VID_0E8D + فحص/تثبيت UsbDk)
+    void fixBromDisconnectOnWindows() {
+        auto &rm = LabRuntimeManager::instance();
+        QString usbdkMsi = rm.usbdkMsiPath();
+
+        QString psFix = QString(R"PS(
+# 1. تعطيل USB Selective Suspend على البطارية والكهرباء لمنع فصل منافذ البروم
+powercfg /SETACVALUEINDEX SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0
+powercfg /SETDCVALUEINDEX SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0
+powercfg /SETACTIVE SCHEME_CURRENT
+
+# 2. تعطيل خفض الطاقة التلقائي عن جميع أجهزة MediaTek (VID_0E8D) في سجل ويندوز
+$mtkKeys = Get-ChildItem -Path 'HKLM:\SYSTEM\CurrentControlSet\Enum\USB' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'VID_0E8D*' }
+foreach ($k in $mtkKeys) {
+    Get-ChildItem -Path $k.PSPath -ErrorAction SilentlyContinue | ForEach-Object {
+        $dp = Join-Path $_.PSPath 'Device Parameters'
+        if (Test-Path $dp) {
+            Set-ItemProperty -Path $dp -Name 'EnhancedPowerManagementEnabled' -Value 0 -Type DWord -ErrorAction SilentlyContinue
+            Set-ItemProperty -Path $dp -Name 'AllowIdleIrpInD3' -Value 0 -Type DWord -ErrorAction SilentlyContinue
+            Set-ItemProperty -Path $dp -Name 'DeviceSelectiveSuspended' -Value 0 -Type DWord -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# 3. التحقق من وجود خدمة UsbDk وتشغيل المثبت إذا لم تكن موجودة
+$svc = Get-Service -Name 'UsbDk' -ErrorAction SilentlyContinue
+if (-not $svc) {
+    $msi = '%1'
+    if ($msi -and (Test-Path $msi)) {
+        Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /passive" -Wait
+    }
+}
+)PS").arg(QDir::toNativeSeparators(usbdkMsi).replace("'", "''"));
+
+        QString scriptFile = QDir::tempPath() + "/abdullah_fix_brom.ps1";
+        QFile f(scriptFile);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
+            f.write(psFix.toUtf8());
+            f.close();
+        }
+
+        logMsg("جاري تشغيل أداة إصلاح فصل البروم بصلاحية المسؤول (تعطيل USB Selective Suspend + إصلاح VID_0E8D + UsbDk)...", "WARN");
+        QString elevateCmd = QString("Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"%1\"' -Wait")
+                                 .arg(QDir::toNativeSeparators(scriptFile));
+
+        launchAsyncProcess("powershell", {"-NoProfile", "-Command", elevateCmd},
+                           QDir::tempPath(),
+                           "تطبيق إصلاح فصل البروم (USB Power + UsbDk)");
     }
 
     QWidget* createMtkTab() {
         QWidget *w = new QWidget(this);
         QVBoxLayout *lay = new QVBoxLayout(w);
-        lay->setSpacing(10);
+        lay->setSpacing(9);
 
         // ملفات Preloader و DA اختيارية
         QHBoxLayout *optRow = new QHBoxLayout();
         mtkPreloaderInput = new QLineEdit(w);
-        mtkPreloaderInput->setPlaceholderText("ملف Preloader مخصص (اختياري - التلقائي يعمل لمعظم الأجهزة)...");
+        mtkPreloaderInput->setPlaceholderText("ملف Preloader مخصص (اختياري)...");
         QPushButton *browsePl = new QPushButton("📂 Preloader", w);
         browsePl->setProperty("class", "SecondaryBtn");
         connect(browsePl, &QPushButton::clicked, this, [this]() {
@@ -256,16 +344,70 @@ private:
         optRow->addWidget(browseDa);
         lay->addLayout(optRow);
 
-        // الصف الأول: القراءة والنسخ الاحتياطي الآمن
+        // صف أدوات منع فصل البروم ومزامنة المكتبات
+        QHBoxLayout *bromFixRow = new QHBoxLayout();
+        chkMtkCrashPl = new QCheckBox("⚡ إجبار التحويل من Preloader إلى BROM (--crash)", w);
+        chkMtkCrashPl->setStyleSheet("color: #FCD34D; font-weight: bold; font-size: 12px;");
+
+        QPushButton *btnHoldBrom = new QPushButton("🔒 تثبيت البروم ومنع الفصل (payload / WDT Off)", w);
+        btnHoldBrom->setProperty("class", "ActionBtn");
+        connect(btnHoldBrom, &QPushButton::clicked, this, [this]() {
+            runMtkOp({"payload"}, "تثبيت وضع البروم وتعطيل الحماية ومؤقت الفصل (Watchdog)");
+        });
+
+        QPushButton *btnFixBromWin = new QPushButton("🛠️ إصلاح فصل البروم (USB Power + UsbDk)", w);
+        btnFixBromWin->setProperty("class", "SecondaryBtn");
+        connect(btnFixBromWin, &QPushButton::clicked, this, [this]() { fixBromDisconnectOnWindows(); });
+
+        QPushButton *btnSyncPy = new QPushButton("🐍 مزامنة مكتبات MTK", w);
+        btnSyncPy->setProperty("class", "SecondaryBtn");
+        connect(btnSyncPy, &QPushButton::clicked, this, [this]() { syncAllMtkLibrariesNow(); });
+
+        bromFixRow->addWidget(chkMtkCrashPl);
+        bromFixRow->addStretch();
+        bromFixRow->addWidget(btnHoldBrom);
+        bromFixRow->addWidget(btnFixBromWin);
+        bromFixRow->addWidget(btnSyncPy);
+        lay->addLayout(bromFixRow);
+
+        // الصف الأول: القراءة وسحب boot.img و init_boot.img والأقسام الحساسة
         QHBoxLayout *r1 = new QHBoxLayout();
-        QPushButton *btnGpt = new QPushButton("📋 قراءة جدول الأقسام (printgpt)", w);
+        QPushButton *btnGpt = new QPushButton("📋 قراءة الأقسام (printgpt)", w);
         btnGpt->setProperty("class", "ActionBtn");
         connect(btnGpt, &QPushButton::clicked, this, [this]() {
             runMtkOp({"printgpt"}, "قراءة جدول أقسام MediaTek (GPT)");
         });
 
-        QPushButton *btnBackupSec = new QPushButton("💾 سحب احتياطي للأقسام الحساسة (nvram/nvdata/seccfg)", w);
-        btnBackupSec->setProperty("class", "ActionBtn");
+        QPushButton *btnDumpBootOnly = new QPushButton("🥾 سحب boot.img فقط", w);
+        btnDumpBootOnly->setProperty("class", "ActionBtn");
+        connect(btnDumpBootOnly, &QPushButton::clicked, this, [this]() {
+            QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+            QString dumpDir = LabRuntimeManager::instance().workspacesDir() + "/Dumps/MTK_Boot_" + ts;
+            QDir().mkpath(dumpDir);
+            runMtkOp({"r", "boot", dumpDir + "/boot.img"}, "سحب boot.img إلى " + dumpDir);
+        });
+
+        QPushButton *btnDumpBootVb = new QPushButton("🥾 سحب boot + vbmeta", w);
+        btnDumpBootVb->setProperty("class", "SecondaryBtn");
+        connect(btnDumpBootVb, &QPushButton::clicked, this, [this]() {
+            QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+            QString dumpDir = LabRuntimeManager::instance().workspacesDir() + "/Dumps/MTK_Boot_" + ts;
+            QDir().mkpath(dumpDir);
+            runMtkOp({"r", "boot,vbmeta", dumpDir + "/boot.img," + dumpDir + "/vbmeta.img"},
+                     "سحب boot و vbmeta إلى " + dumpDir);
+        });
+
+        QPushButton *btnDumpInitBoot = new QPushButton("🥾 سحب init_boot (A13+)", w);
+        btnDumpInitBoot->setProperty("class", "SecondaryBtn");
+        connect(btnDumpInitBoot, &QPushButton::clicked, this, [this]() {
+            QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+            QString dumpDir = LabRuntimeManager::instance().workspacesDir() + "/Dumps/MTK_InitBoot_" + ts;
+            QDir().mkpath(dumpDir);
+            runMtkOp({"r", "init_boot", dumpDir + "/init_boot.img"}, "سحب init_boot.img إلى " + dumpDir);
+        });
+
+        QPushButton *btnBackupSec = new QPushButton("💾 سحب nvram/nvdata/seccfg", w);
+        btnBackupSec->setProperty("class", "SecondaryBtn");
         connect(btnBackupSec, &QPushButton::clicked, this, [this]() {
             QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
             QString dumpDir = LabRuntimeManager::instance().workspacesDir() + "/Dumps/MTK_Sec_" + ts;
@@ -275,55 +417,51 @@ private:
                      "سحب احتياطي للأقسام الحساسة إلى " + dumpDir);
         });
 
-        QPushButton *btnDumpBoot = new QPushButton("🥾 سحب boot + vbmeta", w);
-        btnDumpBoot->setProperty("class", "SecondaryBtn");
-        connect(btnDumpBoot, &QPushButton::clicked, this, [this]() {
-            QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
-            QString dumpDir = LabRuntimeManager::instance().workspacesDir() + "/Dumps/MTK_Boot_" + ts;
-            QDir().mkpath(dumpDir);
-            runMtkOp({"r", "boot,vbmeta", dumpDir + "/boot.img," + dumpDir + "/vbmeta.img"},
-                     "سحب boot و vbmeta إلى " + dumpDir);
-        });
-
         r1->addWidget(btnGpt);
+        r1->addWidget(btnDumpBootOnly);
+        r1->addWidget(btnDumpBootVb);
+        r1->addWidget(btnDumpInitBoot);
         r1->addWidget(btnBackupSec);
-        r1->addWidget(btnDumpBoot);
         r1->addStretch();
         lay->addLayout(r1);
 
         // الصف الثاني: عمليات الصيانة والفك والواجهة الرسومية
         QHBoxLayout *r2 = new QHBoxLayout();
-        QPushButton *btnFrp = new QPushButton("🔓 تخطي FRP (مسح قسم frp)", w);
+        QPushButton *btnFrp = new QPushButton("🔓 تخطي FRP", w);
         btnFrp->setProperty("class", "DangerBtn");
         connect(btnFrp, &QPushButton::clicked, this, [this]() {
             runMtkOp({"e", "frp"}, "مسح قسم الحماية FRP", true);
         });
 
-        QPushButton *btnUnlockBl = new QPushButton("🗝️ فتح البوتلودر (seccfg unlock)", w);
+        QPushButton *btnUnlockBl = new QPushButton("🗝️ فتح البوتلودر (seccfg)", w);
         btnUnlockBl->setProperty("class", "DangerBtn");
         connect(btnUnlockBl, &QPushButton::clicked, this, [this]() {
             runMtkOp({"da", "seccfg", "unlock"}, "فتح البوتلودر عبر seccfg unlock", true);
         });
 
-        QPushButton *btnFormat = new QPushButton("🧹 ضبط مصنع (metadata/userdata)", w);
+        QPushButton *btnFormat = new QPushButton("🧹 ضبط مصنع (userdata)", w);
         btnFormat->setProperty("class", "DangerBtn");
         connect(btnFormat, &QPushButton::clicked, this, [this]() {
             runMtkOp({"e", "metadata,userdata,md_udc"}, "مسح بيانات المستخدم وضبط المصنع", true);
         });
 
-        QPushButton *btnGui = new QPushButton("🖥️ فتح واجهة mtk_gui الكاملة", w);
+        QPushButton *btnGui = new QPushButton("🖥️ واجهة mtk_gui الكاملة", w);
         btnGui->setProperty("class", "SecondaryBtn");
         connect(btnGui, &QPushButton::clicked, this, [this]() {
             auto &rm = LabRuntimeManager::instance();
+            rm.ensurePythonSiteReady();
             if (rm.mtkGuiScript().isEmpty()) {
                 QMessageBox::warning(this, "ملف مفقود", "لم يتم العثور على mtk_gui.py");
                 return;
             }
-            QProcess::startDetached(rm.pythonExe(), {rm.mtkGuiScript()}, QFileInfo(rm.mtkGuiScript()).absolutePath());
+            QProcess *guiProc = new QProcess(this);
+            guiProc->setProcessEnvironment(rm.buildEnhancedEnvironment());
+            guiProc->setWorkingDirectory(QFileInfo(rm.mtkGuiScript()).absolutePath());
+            guiProc->start(rm.pythonExe(), {"-u", rm.mtkGuiScript()});
             logMsg("تم تشغيل واجهة mtk_gui.py المستقلة.", "SUCCESS");
         });
 
-        QPushButton *btnMount = new QPushButton("💽 تركيب الأقسام كقرص (WinFsp)", w);
+        QPushButton *btnMount = new QPushButton("💽 تركيب الأقسام (WinFsp)", w);
         btnMount->setProperty("class", "SecondaryBtn");
         connect(btnMount, &QPushButton::clicked, this, [this]() {
             QString mountPt = LabRuntimeManager::instance().workspacesDir() + "/MTK_Mount";
@@ -368,8 +506,7 @@ private:
         auto &rm = LabRuntimeManager::instance();
         if (rm.edlScript().isEmpty()) {
             QMessageBox::warning(this, "محرك EDL غير مضاف",
-                "لم يتم العثور على محرك bkerler/edl داخل Engines/edl/edl.py.\n"
-                "يمكنك نسخ مستودع bkerler/edl داخل مجلد Engines/edl وسيعمل فوراً.");
+                "لم يتم العثور على محرك bkerler/edl داخل Engines/edl/edl.py.");
             return;
         }
         if (askConfirm) {
@@ -380,7 +517,7 @@ private:
         }
 
         QStringList args;
-        args << rm.edlScript();
+        args << "-u" << rm.edlScript();
         args.append(opArgs);
         QString loader = edlLoaderPathInput->text().trimmed();
         if (!loader.isEmpty() && QFile::exists(loader)) {
@@ -394,14 +531,13 @@ private:
         QVBoxLayout *lay = new QVBoxLayout(w);
         lay->setSpacing(10);
 
-        // محرك المطابقة الفورية مع loaders_index.json
         QGridLayout *matchGrid = new QGridLayout();
         edlHwidInput = new QLineEdit(w);
         edlHwidInput->setPlaceholderText("HW_ID (16 خانة، مثال: 000bf0e100000000)");
         edlPkHashInput = new QLineEdit(w);
-        edlPkHashInput->setPlaceholderText("PK_HASH[:8] (أول 16 خانة، مثال: 60ba997fef6da9f0)");
+        edlPkHashInput->setPlaceholderText("PK_HASH[:8] (أول 16 خانة)");
         edlModelInput = new QLineEdit(w);
-        edlModelInput->setPlaceholderText("أو كود الموديل (مثال: PD1818 / CPH...)");
+        edlModelInput->setPlaceholderText("أو كود الموديل (مثال: PD1818)");
 
         QPushButton *matchLoaderBtn = new QPushButton("🎯 مطابقة تلقائية من فهرس اللودرات", w);
         matchLoaderBtn->setProperty("class", "ActionBtn");
@@ -415,7 +551,7 @@ private:
                 edlMatchInfoLbl->setStyleSheet("color: #6DD58C; font-weight: bold;");
                 logMsg("✔ تم العثور على لودر مطابق: " + res.filename + " (" + res.matchReason + ")", "SUCCESS");
             } else {
-                edlMatchInfoLbl->setText("⚠ لم يتم العثور على لودر مطابق في loaders_index.json — تأكد من فهرسة مجلد اللودرات.");
+                edlMatchInfoLbl->setText("⚠ لم يتم العثور على لودر مطابق في loaders_index.json.");
                 edlMatchInfoLbl->setStyleSheet("color: #FCD34D; font-weight: bold;");
             }
         });
@@ -426,11 +562,10 @@ private:
         matchGrid->addWidget(matchLoaderBtn, 0, 3);
         lay->addLayout(matchGrid);
 
-        edlMatchInfoLbl = new QLabel("ℹ️ أدخل HW_ID/PK_HASH أو الموديل للمطابقة الفورية، أو اتركه للوكيل الذكي ليقرأه تلقائياً عبر Sahara.", w);
+        edlMatchInfoLbl = new QLabel("ℹ️ أدخل HW_ID/PK_HASH أو الموديل للمطابقة الفورية من فهرس اللودرات.", w);
         edlMatchInfoLbl->setStyleSheet("color: #A8C7FA; font-size: 12px;");
         lay->addWidget(edlMatchInfoLbl);
 
-        // مسار اللودر الفعلي
         QHBoxLayout *ldrRow = new QHBoxLayout();
         edlLoaderPathInput = new QLineEdit(w);
         edlLoaderPathInput->setPlaceholderText("مسار ملف Firehose Loader (.bin / .elf / .mbn)...");
@@ -447,7 +582,6 @@ private:
         ldrRow->addWidget(browseLdr);
         lay->addLayout(ldrRow);
 
-        // أزرار عمليات EDL
         QHBoxLayout *opsRow = new QHBoxLayout();
         QPushButton *btnEdlGpt = new QPushButton("📋 قراءة GPT (printgpt)", w);
         btnEdlGpt->setProperty("class", "ActionBtn");
@@ -485,10 +619,9 @@ private:
         opsRow->addStretch();
         lay->addLayout(opsRow);
 
-        // سطر أوامر EDL حر
         QHBoxLayout *edlCmdRow = new QHBoxLayout();
         edlCustomCmdInput = new QLineEdit(w);
-        edlCustomCmdInput->setPlaceholderText("أمر edl حر (مثال: r boot boot.img أو qfil rawprogram0.xml patch0.xml)...");
+        edlCustomCmdInput->setPlaceholderText("أمر edl حر (مثال: r boot boot.img)...");
         QPushButton *runEdlCustomBtn = new QPushButton("▶️ تنفيذ EDL", w);
         runEdlCustomBtn->setProperty("class", "ActionBtn");
         auto doEdlCustom = [this]() {
@@ -508,15 +641,14 @@ private:
     }
 
     // =========================================================================
-    // 3. تبويب استوديو الرومات (payload_dumper + abe.jar للنسخ المشفرة)
+    // 3. تبويب استوديو الرومات (payload_dumper + abe.jar)
     // =========================================================================
     QWidget* createRomAndAbeTab() {
         QWidget *w = new QWidget(this);
         QVBoxLayout *lay = new QVBoxLayout(w);
         lay->setSpacing(10);
 
-        // --- القسم أ: Payload Dumper ---
-        QLabel *secA = new QLabel("1️⃣ استخراج ملفات النظام من payload.bin (يدعم Full OTA و Incremental OTA):", w);
+        QLabel *secA = new QLabel("1️⃣ استخراج ملفات النظام من payload.bin (Full + Incremental OTA):", w);
         secA->setStyleSheet("color: #A8C7FA; font-weight: bold; font-size: 13px;");
         lay->addWidget(secA);
 
@@ -546,10 +678,8 @@ private:
 
         QHBoxLayout *pRow2 = new QHBoxLayout();
         payloadPartsInput = new QLineEdit("boot,init_boot,vbmeta,vendor_boot", w);
-        payloadPartsInput->setPlaceholderText("الأقسام المطلوبة (مثال: boot,init_boot,vbmeta — أو اتركه فارغاً لاستخراج الكل)");
-
         payloadOldDirInput = new QLineEdit(w);
-        payloadOldDirInput->setPlaceholderText("مجلد old (اختياري للتحديثات التراكمية --diff فقط)...");
+        payloadOldDirInput->setPlaceholderText("مجلد old (اختياري لـ --diff)...");
 
         QPushButton *runPayloadBtn = new QPushButton("⚙️ استخراج الآن (payload_dumper)", w);
         runPayloadBtn->setProperty("class", "ActionBtn");
@@ -567,7 +697,7 @@ private:
             }
             QDir().mkpath(outDir);
 
-            QStringList args = {rm.payloadDumperScript(), "--out", outDir};
+            QStringList args = {"-u", rm.payloadDumperScript(), "--out", outDir};
             QString parts = payloadPartsInput->text().trimmed();
             if (!parts.isEmpty()) args << "--images" << parts;
             QString oldDir = payloadOldDirInput->text().trimmed();
@@ -586,8 +716,7 @@ private:
         pRow2->addWidget(runPayloadBtn);
         lay->addLayout(pRow2);
 
-        // --- القسم ب: Android Backup Extractor (abe.jar) ---
-        QLabel *secB = new QLabel("2️⃣ فك وحزم ملفات النسخ الاحتياطي (.ab) المشفرة بكلمة مرور عبر محرك Java (abe.jar):", w);
+        QLabel *secB = new QLabel("2️⃣ فك وحزم ملفات (.ab) المشفرة بكلمة مرور عبر Java (abe.jar):", w);
         secB->setStyleSheet("color: #FCD34D; font-weight: bold; font-size: 13px; margin-top: 8px;");
         lay->addWidget(secB);
 
@@ -638,7 +767,7 @@ private:
             launchAsyncProcess(rm.javaExe(), args, QFileInfo(outF).absolutePath(), "ABE " + mode);
         };
 
-        QPushButton *btnAbeUnpack = new QPushButton("🔓 فك التشفير والتحويل إلى .tar (abe unpack)", w);
+        QPushButton *btnAbeUnpack = new QPushButton("🔓 فك التشفير إلى .tar (abe unpack)", w);
         btnAbeUnpack->setProperty("class", "ActionBtn");
         connect(btnAbeUnpack, &QPushButton::clicked, this, [=]() { runAbe("unpack"); });
 
