@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime_manager.h"
+#include "plugin_manager_page.h"
 
 #include <QWidget>
 #include <QFrame>
@@ -585,7 +586,15 @@ foreach ($d in $items) {
             if (a.startsWith("printgpt") || a.startsWith("r ") || a == "reset") return RiskLevel::SafeRead;
             return RiskLevel::CriticalDestructive;
         }
-
+if (toolName == "run_plugin") {
+            LabPluginInfo pInfo;
+            if (LabPluginRegistry::instance().findById(args.value("plugin_id").toString(), pInfo)) {
+                if (pInfo.risk == "safe") return RiskLevel::SafeRead;
+                if (pInfo.risk == "critical") return RiskLevel::CriticalDestructive;
+            }
+            return RiskLevel::ModerateRepair;
+        }
+        
         QString cmd;
         if (toolName == "run_adb_command") cmd = args.value("args").toString().toLower().trimmed();
         else if (toolName == "run_fastboot_command") cmd = args.value("args").toString().toLower().trimmed();
@@ -752,6 +761,14 @@ foreach ($d in $items) {
                 {"solution_steps", prop("STRING", "Verified repair steps/commands that solved it.")}
             }, {"title", "symptom", "solution_steps"}));
 
+decls.append(makeTool("run_plugin",
+            "Runs a dynamically installed user plugin from Plugins/ by its plugin_id with optional CLI arguments.",
+            QJsonObject{
+                {"plugin_id", prop("STRING", "Exact plugin_id listed in the Plugins section of the system prompt.")},
+                {"args", prop("STRING", "Optional CLI arguments string (e.g. '--section battery').")},
+                {"reason", prop("STRING", "Short Arabic explanation.")}
+            }, {"plugin_id", "reason"}));
+            
         return decls;
     }
 
@@ -785,7 +802,8 @@ foreach ($d in $items) {
             "5. مع أجهزة Qualcomm في وضع 9008 استخدم `match_and_run_edl` لمطابقة اللودر الصحيح تلقائياً من `loaders_index.json`.\n"
             "6. عندما تنجح في حل مشكلة معقدة ومجربة، احفظ خلاصتها في الذاكرة المحلية عبر `save_repair_playbook`.\n"
             "7. قدّم تقاريرك بالعربية بوضوح: [الوضع المكتشف]، [التحليل والأدلة]، [الإصلاح المنفذ]، و[النتيجة النهائية]."
-            + loadPlaybooksSummary();
+            + loadPlaybooksSummary()
+            + LabPluginRegistry::instance().buildAiPluginsPromptBlock();
     }
 
     // --- بدء طلب جديد ---
@@ -1103,6 +1121,7 @@ foreach ($d in $items) {
         if (c.name == "uad_lookup_and_manage") return QString("UAD %1 %2").arg(c.args.value("action").toString(), c.args.value("package").toString());
         if (c.name == "extract_payload_or_abe") return QString("%1 -> %2").arg(c.args.value("engine").toString(), c.args.value("input_path").toString());
         if (c.name == "save_repair_playbook") return "save_repair_playbook(" + c.args.value("title").toString() + ")";
+        if (c.name == "run_plugin") return QString("plugin[%1] %2").arg(c.args.value("plugin_id").toString(), c.args.value("args").toString()); // <-- الإضافة هنا
         return c.name;
     }
 
@@ -1126,6 +1145,8 @@ foreach ($d in $items) {
         else if (call.name == "uad_lookup_and_manage") output = execUadTool(call.args);
         else if (call.name == "extract_payload_or_abe") output = execPayloadOrAbe(call.args);
         else if (call.name == "save_repair_playbook") output = execSavePlaybook(call.args);
+        else if (call.name == "run_plugin") output = LabPluginRegistry::instance().executePluginSync(
+            call.args.value("plugin_id").toString(), call.args.value("args").toString()); // <-- الإضافة هنا
         else output = "ERROR: Unknown tool " + call.name;
 
         if (output.size() > 12000) {
