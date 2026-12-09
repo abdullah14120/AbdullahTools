@@ -36,6 +36,10 @@ jobs:
     - name: 6. بناء AbdullahTool.exe عبر CMake و MSVC
       shell: pwsh
       run: |
+        if (-not (Test-Path "third_party/ElaWidgetTools/ElaWidgetTools/CMakeLists.txt")) {
+            New-Item -ItemType Directory -Force -Path "third_party" | Out-Null
+            git clone --depth 1 https://github.com/Liniyous/ElaWidgetTools.git third_party/ElaWidgetTools
+        }
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
         $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
@@ -72,6 +76,14 @@ jobs:
         $exePath = Get-ChildItem -Path "build" -Recurse -Filter "AbdullahTool.exe" | Select-Object -First 1 -ExpandProperty FullName
         if (-not $exePath) { throw "AbdullahTool.exe not found!" }
         Copy-Item $exePath -Destination "dist/" -Force
+        
+        $elaDll = Get-ChildItem -Path "build" -Recurse -Filter "ElaWidgetTools.dll" | Select-Object -First 1 -ExpandProperty FullName
+        if ($elaDll) {
+            Copy-Item $elaDll -Destination "dist/" -Force
+            Write-Host "✔ Copied ElaWidgetTools.dll"
+        } else {
+            throw "ElaWidgetTools.dll not found in build output!"
+        }
 
         # جلب مكتبات تشغيل Qt 6 بأمان (عبر PATH أو المتغيرات أو البحث المباشر)
         $qtBin = (Get-Command windeployqt.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
