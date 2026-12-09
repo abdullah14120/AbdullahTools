@@ -12,6 +12,7 @@
 #include "ai_repair_agent.h"
 #include "mtk_edl_lab_page.h"
 #include "uad_debloater_page.h"
+#include "plugin_manager_page.h"
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QStackedWidget>
@@ -778,6 +779,7 @@ LabRuntimeManager::instance().ensureWorkspaces();
         pagesStack->addWidget(new MtkEdlLabPage(mainLogger, this));                             // 9: مختبر المعالجات والروم
         pagesStack->addWidget(new UadDebloaterPage(mainLogger, this));                          // 10: منظف حزم النظام UAD
         pagesStack->addWidget(new RuntimeCenterPage(mainLogger, this));                         // 11: مركز البيئات والمحركات
+        pagesStack->addWidget(new PluginManagerPage(mainLogger, this)); // 12: مدير الإضافات الديناميكي
 
         workAreaLayout->addWidget(pagesStack, 3);
         workAreaLayout->addWidget(createConsolePanel(), 2);
@@ -961,7 +963,8 @@ private:
             {"🤖  مهندس الصيانة الذكي (AI Lab)", 8},
             {"🔬  مختبر المعالجات والروم (MTK/EDL)", 9},
             {"🛡️  منظّف حزم النظام (UAD-NG)", 10},
-            {"⚙️  مركز البيئات والمحركات", 11}
+            {"⚙️  مركز البيئات والمحركات", 11},
+            {"🧩  الإضافات الديناميكية (Plugins)", 12}
         };
 
         for (const auto &item : items) {
