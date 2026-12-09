@@ -13,6 +13,18 @@
 #include "mtk_edl_lab_page.h"
 #include "uad_debloater_page.h"
 #include "plugin_manager_page.h"
+#include "ElaApplication.h"
+#include "ElaDockWidget.h"
+#include "ElaMenu.h"
+#include "ElaMessageBar.h"
+#include "ElaProgressRing.h"
+#include "ElaStatusBar.h"
+#include "ElaSuggestBox.h"
+#include "ElaText.h"
+#include "ElaTheme.h"
+#include "ElaToolButton.h"
+#include "ElaWindow.h"
+#include "fluent_ui_kit.h"
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QStackedWidget>
@@ -53,6 +65,7 @@
 #include <QDesktopServices>
 #include <QUrl>
 #include <QScrollArea>
+#include <QHash>
 
 // ============================================================================
 // نافذة فرعية متقدمة لإدارة، إعادة تسمية، وتعديل محتوى ملفات الـ XML قبل الحقن
@@ -620,7 +633,7 @@ private:
 // ============================================================================
 // 2. الواجهة الرئيسية للأداة (بألوان وخطوط Gemini Dark UI)
 // ============================================================================
-class MainWindow : public QMainWindow {
+class MainWindow : public ElaWindow {
     Q_OBJECT
 public:
     struct AdbStep {
@@ -629,184 +642,50 @@ public:
         QString successLog;
     };
 
-    MainWindow(QWidget *parent = nullptr) : QMainWindow(parent) {
-        setWindowTitle("AbdullahTool Pro v2.3 - النظام المتكامل لإدارة أجهزة الأندرويد");
-        resize(1180, 780);
-        setMinimumSize(1020, 680);
-        setLayoutDirection(Qt::RightToLeft);
+    MainWindow(QWidget *parent = nullptr) : ElaWindow(parent) {
+        LabRuntimeManager::instance().ensureWorkspaces();
 
-        setStyleSheet(R"(
-            QMainWindow, QWidget {
-                background-color: #131314;
-                color: #E3E3E3;
-                font-family: 'IBM Plex Sans Arabic', 'Noto Sans Arabic', 'Cairo', 'Segoe UI';
-            }
-            QFrame#TopBar {
-                background-color: #1E1F20;
-                border-bottom: 1px solid #282A2C;
-            }
-            QFrame#SideBar {
-                background-color: #1E1F20;
-                border-left: 1px solid #282A2C;
-            }
-            QFrame#Card {
-                background-color: #1E1F20;
-                border: 1px solid #282A2C;
-                border-radius: 14px;
-            }
-            QFrame#StatCard {
-                background-color: #131314;
-                border: 1px solid #282A2C;
-                border-radius: 12px;
-            }
-            QPushButton.NavBtn {
-                background-color: transparent;
-                color: #C4C7C5;
-                text-align: right;
-                padding: 13px 16px;
-                border-radius: 20px;
-                font-size: 13px;
-                font-weight: 600;
-                border: none;
-            }
-            QPushButton.NavBtn:hover {
-                background-color: #282A2C;
-                color: #E3E3E3;
-            }
-            QPushButton.NavBtn:checked {
-                background-color: #004A77;
-                color: #C2E7FF;
-                font-weight: bold;
-            }
-            QPushButton.ActionBtn {
-                background-color: #A8C7FA;
-                color: #062E6F;
-                border: none;
-                border-radius: 10px;
-                padding: 10px 18px;
-                font-size: 13px;
-                font-weight: bold;
-            }
-            QPushButton.ActionBtn:hover {
-                background-color: #D3E3FD;
-            }
-            QPushButton.SecondaryBtn {
-                background-color: #282A2C;
-                color: #E3E3E3;
-                border: 1px solid #333537;
-                border-radius: 10px;
-                padding: 9px 15px;
-                font-size: 12px;
-                font-weight: 600;
-            }
-            QPushButton.SecondaryBtn:hover {
-                background-color: #333537;
-                border: 1px solid #444746;
-            }
-            QPushButton.DangerBtn {
-                background-color: #3C1919;
-                color: #F2B8B5;
-                border: 1px solid #601410;
-                border-radius: 10px;
-                padding: 9px 15px;
-                font-size: 12px;
-                font-weight: bold;
-            }
-            QPushButton.DangerBtn:hover {
-                background-color: #601410;
-                color: #FFFFFF;
-            }
-            QLineEdit, QComboBox {
-                background-color: #131314;
-                border: 1px solid #333537;
-                border-radius: 10px;
-                padding: 9px 14px;
-                color: #E3E3E3;
-                font-size: 13px;
-            }
-            QLineEdit:focus, QComboBox:focus {
-                border: 1px solid #A8C7FA;
-            }
-            QComboBox::drop-down { border: 0px; }
-            QProgressBar {
-                background-color: #282A2C;
-                border: 1px solid #333537;
-                border-radius: 8px;
-                text-align: center;
-                color: #E3E3E3;
-                font-weight: bold;
-                font-size: 11px;
-            }
-            QProgressBar::chunk {
-                background-color: #6DD58C;
-                border-radius: 7px;
-            }
-        )");
-
-        QWidget *central = new QWidget(this);
-        setCentralWidget(central);
-        QVBoxLayout *rootLayout = new QVBoxLayout(central);
-        rootLayout->setContentsMargins(0, 0, 0, 0);
-        rootLayout->setSpacing(0);
-
-        rootLayout->addWidget(createTopBar());
-
-        QHBoxLayout *bodyLayout = new QHBoxLayout();
-        bodyLayout->setContentsMargins(0, 0, 0, 0);
-        bodyLayout->setSpacing(0);
-
-        bodyLayout->addWidget(createSidebar());
-
-        QVBoxLayout *workAreaLayout = new QVBoxLayout();
-        workAreaLayout->setContentsMargins(18, 18, 18, 18);
-        workAreaLayout->setSpacing(14);
-
-        pagesStack = new QStackedWidget(this);
-        pagesStack->addWidget(createDashboardPage());      // 0: معلومات الهاتف والتحكم
-        pagesStack->addWidget(createAppManagerPage());     // 1: مدير التطبيقات APK
-        pagesStack->addWidget(createBackupRestorePage());  // 2: النسخ الاحتياطي وحقن data/data والمحرر
-        pagesStack->addWidget(createFileTransferPage());   // 3: نقل وسحب الملفات
-        pagesStack->addWidget(createShellTerminalPage());  // 4: أوامر Shell المتقدمة
-        pagesStack->addWidget(createWirelessControlPage()); // 5: الربط اللاسلكي والتحكم بالشاشة
-        pagesStack->addWidget(createLocalBridgePage());         // 6: الاتصال عبر التطبيق الوسيط (Local Wi-Fi Bridge)
-
-        pagesStack->addWidget(createWhatsAppHubPage());         // 7: مدير ونقل الواتساب الشامل
-
-LabRuntimeManager::instance().ensureWorkspaces();
-        auto mainLogger = [this](const QString &msg, const QString &lvl) { appendLog(msg, lvl); };
-
-        pagesStack->addWidget(new AiRepairAgentPage(getAdbExecutablePath(), mainLogger, this)); // 8: مهندس الصيانة الذكي
-        pagesStack->addWidget(new MtkEdlLabPage(mainLogger, this));                             // 9: مختبر المعالجات والروم
-        pagesStack->addWidget(new UadDebloaterPage(mainLogger, this));                          // 10: منظف حزم النظام UAD
-        pagesStack->addWidget(new RuntimeCenterPage(mainLogger, this));                         // 11: مركز البيئات والمحركات
-        pagesStack->addWidget(new PluginManagerPage(mainLogger, this)); // 12: مدير الإضافات الديناميكي
-
-        workAreaLayout->addWidget(pagesStack, 3);
-        workAreaLayout->addWidget(createConsolePanel(), 2);
-
-        bodyLayout->addLayout(workAreaLayout, 1);
-        rootLayout->addLayout(bodyLayout, 1);
+        initFluentWindow();
+        initTopBarAndDock();
+        initNavigationPages();
+        initThemeSync();
 
         deviceTimer = new QTimer(this);
         connect(deviceTimer, &QTimer::timeout, this, &MainWindow::checkDeviceSilently);
         deviceTimer->start(3500);
 
-        appendLog("تم تشغيل AbdullahTool Pro v2.3 بنجاح. جميع الأنظمة جاهزة.", "SUCCESS");
+        appendLog("تم تشغيل AbdullahTool Lab Edition v3.0 بنجاح. جميع الأنظمة جاهزة.", "SUCCESS");
         checkDeviceSilently();
+
+        ElaMessageBar::success(ElaMessageBarType::BottomRight,
+                               "AbdullahTool Lab Edition",
+                               "تم تهيئة الواجهة الاحترافية وكافة المحركات بنجاح.",
+                               2500);
     }
 
     void setLicenseBadgeText(const QString &text) {
-        licenseBadge->setText("🛡️ " + text);
+        if (licenseBadge) licenseBadge->setText("🛡️ " + text);
+        setUserInfoCardSubTitle(text);
     }
 
 private:
-    QLabel *licenseBadge;
-    QLabel *connectionBadge;
-    QLineEdit *wifiIpInput;
-    QStackedWidget *pagesStack;
-    QTextEdit *consoleBox;
-    QProgressBar *operationProgress;
-    QTimer *deviceTimer;
+    // عناصر واجهة ElaWidgetTools V3.0
+    ElaSuggestBox   *m_suggestBox    = nullptr;
+    ElaProgressRing *m_busyRing      = nullptr;
+    ElaText         *m_statusText    = nullptr;
+    ElaDockWidget   *m_logDock       = nullptr;
+    FluentLogPanel  *m_logPanel      = nullptr;
+    EscrcpyHomePage *m_homePage      = nullptr;
+    QHash<QString, QWidget*> m_routeWidgets;
+    QString m_expDevicesKey;
+    QString m_runtimeFooterKey;
+    QString m_pluginsFooterKey;
+
+    QLabel *licenseBadge = nullptr;
+    QLabel *connectionBadge = nullptr;
+    QTextEdit *consoleBox = nullptr;
+    QProgressBar *operationProgress = nullptr;
+    QTimer *deviceTimer = nullptr;
 
     QQueue<AdbStep> stepQueue;
     bool isSequenceRunning = false;
@@ -877,137 +756,254 @@ private:
     QLabel *waHubStatusLabel;
     QProcess *wabViewerProcess = nullptr;  
     
-    // --- الشريط العلوي ---
-    QWidget* createTopBar() {
-        QFrame *topBar = new QFrame(this);
-        topBar->setObjectName("TopBar");
-        topBar->setFixedHeight(66);
-
-        QHBoxLayout *layout = new QHBoxLayout(topBar);
-        layout->setContentsMargins(20, 0, 20, 0);
-
-        QLabel *brandTitle = new QLabel("✨ ABDULLAH TOOL PRO", topBar);
-        brandTitle->setStyleSheet("font-size: 18px; font-weight: bold; color: #A8C7FA;");
-
-        licenseBadge = new QLabel("🛡️ اشتراك مفعل", topBar);
-        licenseBadge->setStyleSheet("background-color: #004A77; color: #C2E7FF; padding: 6px 14px; border-radius: 16px; font-size: 12px; font-weight: bold;");
-
-        wifiIpInput = new QLineEdit(topBar);
-        wifiIpInput->setPlaceholderText("IP:Port لاسلكي (مثال 192.168.1.15:5555)");
-        wifiIpInput->setFixedWidth(230);
-
-        QPushButton *wifiConnectBtn = new QPushButton("📡 ربط لاسلكي", topBar);
-        wifiConnectBtn->setProperty("class", "SecondaryBtn");
-        connect(wifiConnectBtn, &QPushButton::clicked, this, [=]() {
-            QString addr = wifiIpInput->text().trimmed();
-            if (addr.isEmpty()) {
-                QMessageBox::warning(this, "تنبيه", "أدخل عنوان IP والمنفذ أولاً للربط اللاسلكي!");
-                return;
-            }
-            appendLog("جاري الاتصال لاسلكياً بالجهاز: " + addr, "INFO");
-            runAdbCommand({"connect", addr}, "تم إرسال طلب الربط اللاسلكي.");
-        });
-
-        connectionBadge = new QLabel("● جاري البحث عن جهاز متصل...", topBar);
-        connectionBadge->setStyleSheet("background-color: #282A2C; color: #FCD34D; padding: 6px 14px; border-radius: 16px; font-size: 12px; font-weight: bold;");
-
-        QPushButton *refreshBtn = new QPushButton("🔄 فحص الاتصال", topBar);
-        refreshBtn->setProperty("class", "SecondaryBtn");
-        connect(refreshBtn, &QPushButton::clicked, this, [=]() {
-            appendLog("جاري فحص الأجهزة المتصلة عبر USB والشبكة...", "INFO");
-            checkDeviceSilently();
-            readFullDeviceInfo();
-        });
-
-        layout->addWidget(brandTitle);
-        layout->addSpacing(10);
-        layout->addWidget(licenseBadge);
-        layout->addStretch();
-        layout->addWidget(wifiIpInput);
-        layout->addWidget(wifiConnectBtn);
-        layout->addSpacing(6);
-        layout->addWidget(connectionBadge);
-        layout->addSpacing(6);
-        layout->addWidget(refreshBtn);
-
-        return topBar;
+void setGlobalBusy(bool busy, const QString &hint = QString()) {
+        if (m_busyRing) {
+            m_busyRing->setIsBusying(busy);
+            m_busyRing->setVisible(busy);
+        }
+        if (operationProgress) {
+            operationProgress->setRange(0, busy ? 0 : 100);
+            if (!busy) operationProgress->setValue(100);
+        }
+        if (!hint.isEmpty() && m_statusText) {
+            m_statusText->setText(hint);
+        }
     }
 
-    // --- القائمة الجانبية ---
-    QWidget* createSidebar() {
-        QFrame *sidebar = new QFrame(this);
-        sidebar->setObjectName("SideBar");
-        sidebar->setFixedWidth(255);
+    void navigateByRoute(const QString &routeName) {
+        QWidget *target = m_routeWidgets.value(routeName, nullptr);
+        if (target) {
+            const QString key = target->property("ElaPageKey").toString();
+            if (!key.isEmpty()) navigation(key);
+        }
+    }
 
-        QVBoxLayout *layout = new QVBoxLayout(sidebar);
-        layout->setContentsMargins(14, 18, 14, 18);
-        layout->setSpacing(8);
+    void initFluentWindow() {
+        setFocusPolicy(Qt::StrongFocus);
+        setAppBarHeight(45);
+        resize(1280, 780);
+        setNavigationBarWidth(245);
+        setWindowTitle("AbdullahTool — Lab Edition v3.0");
+        setStackSwitchMode(ElaWindowType::StackSwitchMode::Scale);
 
-        QLabel *menuHeader = new QLabel("قائمة المهام الرئيسية", sidebar);
-        menuHeader->setStyleSheet("color: #8E918F; font-size: 12px; font-weight: bold; padding-right: 10px; margin-bottom: 4px;");
-        layout->addWidget(menuHeader);
+        setUserInfoCardPixmap(FluentThemeHelper::makeBadgePixmap("AB", QColor("#0067C0"), QColor("#06B6D4")));
+        setUserInfoCardTitle("AbdullahTool");
+        setUserInfoCardSubTitle("Lab Edition v3.0");
 
-        QButtonGroup *navGroup = new QButtonGroup(this);
-        navGroup->setExclusive(true);
+        ElaMenu *appBarMenu = new ElaMenu(this);
+        appBarMenu->setMenuItemHeight(28);
+        connect(appBarMenu->addElaIconAction(ElaIconType::MoonStars, "تبديل الثيم (داكن / فاتح)"),
+                &QAction::triggered, this, []() {
+            eTheme->setThemeMode(eTheme->getThemeMode() == ElaThemeType::Dark
+                                     ? ElaThemeType::Light
+                                     : ElaThemeType::Dark);
+        });
+        connect(appBarMenu->addElaIconAction(ElaIconType::Code, "إظهار / إخفاء سجل العمليات"),
+                &QAction::triggered, this, [this]() {
+            if (m_logDock) m_logDock->setVisible(!m_logDock->isVisible());
+        });
+        appBarMenu->addSeparator();
+        connect(appBarMenu->addElaIconAction(ElaIconType::GearComplex, "مركز البيئات والمحركات"),
+                &QAction::triggered, this, [this]() {
+            navigation(m_runtimeFooterKey);
+        });
+        setCustomMenu(appBarMenu);
+    }
 
-        struct NavItem { QString title; int index; };
-        QList<NavItem> items = {
-            {"📊  معلومات الهاتف والتحكم", 0},
-            {"📦  مدير التطبيقات (APK)", 1},
-            {"🧬  بيانات وحزم data/data", 2},
-            {"📁  نقل وسحب الملفات", 3},
-            {"💻  أوامر Shell المتقدمة", 4},
-            {"📡  الربط اللاسلكي والشاشة", 5},
-            {"🌐  التطبيق الوسيط (Wi-Fi Bridge)", 6},
-            {"💬  مدير ونقل الواتساب الشامل", 7},
-            {"🤖  مهندس الصيانة الذكي (AI Lab)", 8},
-            {"🔬  مختبر المعالجات والروم (MTK/EDL)", 9},
-            {"🛡️  منظّف حزم النظام (UAD-NG)", 10},
-            {"⚙️  مركز البيئات والمحركات", 11},
-            {"🧩  الإضافات الديناميكية (Plugins)", 12}
+    void initTopBarAndDock() {
+        QWidget *topCustom = new QWidget(this);
+        QHBoxLayout *topLay = new QHBoxLayout(topCustom);
+        topLay->setContentsMargins(14, 10, 14, 4);
+        topLay->setSpacing(10);
+
+        m_suggestBox = new ElaSuggestBox(topCustom);
+        m_suggestBox->setFixedWidth(260);
+        m_suggestBox->setPlaceholderText("ابحث عن أداة أو صفحة...");
+        connect(m_suggestBox, &ElaSuggestBox::suggestionClicked, this,
+                [this](const ElaSuggestBox::SuggestData &data) {
+            navigation(data.getSuggestData().value("ElaPageKey").toString());
+        });
+
+        licenseBadge = new QLabel("🛡️ اشتراك مفعل", topCustom);
+        licenseBadge->setStyleSheet("background-color: #004A77; color: #C2E7FF; padding: 5px 12px; border-radius: 14px; font-size: 11px; font-weight: bold;");
+
+        connectionBadge = new QLabel("● غير متصل - بانتظار USB أو WiFi", topCustom);
+        connectionBadge->setStyleSheet("background-color: #282A2C; color: #FCD34D; padding: 5px 12px; border-radius: 14px; font-size: 11px; font-weight: bold;");
+
+        ElaToolButton *logToggleBtn = new ElaToolButton(topCustom);
+        logToggleBtn->setText("سجل العمليات");
+        logToggleBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        logToggleBtn->setElaIcon(ElaIconType::Code);
+        logToggleBtn->setIsTransparent(false);
+        connect(logToggleBtn, &ElaToolButton::clicked, this, [this]() {
+            if (m_logDock) m_logDock->setVisible(!m_logDock->isVisible());
+        });
+
+        ElaToolButton *themeToggleBtn = new ElaToolButton(topCustom);
+        themeToggleBtn->setFixedSize(34, 34);
+        themeToggleBtn->setElaIcon(ElaIconType::MoonStars);
+        themeToggleBtn->setIsTransparent(false);
+        themeToggleBtn->setToolTip("تبديل الوضع الداكن / الفاتح");
+        connect(themeToggleBtn, &ElaToolButton::clicked, this, []() {
+            eTheme->setThemeMode(eTheme->getThemeMode() == ElaThemeType::Dark
+                                     ? ElaThemeType::Light
+                                     : ElaThemeType::Dark);
+        });
+
+        m_busyRing = new ElaProgressRing(topCustom);
+        m_busyRing->setBusyingWidth(3);
+        m_busyRing->setFixedSize(22, 22);
+        m_busyRing->setIsBusying(false);
+        m_busyRing->setVisible(false);
+
+        topLay->addWidget(m_suggestBox);
+        topLay->addWidget(licenseBadge);
+        topLay->addStretch();
+        topLay->addWidget(connectionBadge);
+        topLay->addWidget(m_busyRing);
+        topLay->addWidget(logToggleBtn);
+        topLay->addWidget(themeToggleBtn);
+        setCentralCustomWidget(topCustom);
+
+        // لوحة السجل السفلية القابلة للطي والإرساء
+        m_logDock = new ElaDockWidget("سجل العمليات والمخرجات المباشر", this);
+        m_logPanel = new FluentLogPanel(m_logDock);
+        m_logDock->setWidget(m_logPanel);
+        addDockWidget(Qt::BottomDockWidgetArea, m_logDock);
+        resizeDocks({m_logDock}, {195}, Qt::Vertical);
+        m_logDock->hide();
+
+        consoleBox        = m_logPanel->console;
+        operationProgress = m_logPanel->progressBar;
+
+        ElaStatusBar *statusBar = new ElaStatusBar(this);
+        m_statusText = new ElaText("● جاهز للعمل — اضغط (سجل العمليات) بالأعلى لعرض المخرجات التفصيلية.", this);
+        m_statusText->setTextPixelSize(13);
+        statusBar->addWidget(m_statusText);
+        setStatusBar(statusBar);
+    }
+
+    void initNavigationPages() {
+        auto mainLogger = [this](const QString &msg, const QString &lvl) {
+            appendLog(msg, lvl);
         };
 
-        for (const auto &item : items) {
-            QPushButton *btn = new QPushButton(item.title, sidebar);
-            btn->setProperty("class", "NavBtn");
-            btn->setCheckable(true);
-            btn->setCursor(Qt::PointingHandCursor);
-            if (item.index == 0) btn->setChecked(true);
-
-            navGroup->addButton(btn, item.index);
-            connect(btn, &QPushButton::clicked, this, [=]() {
-                pagesStack->setCurrentIndex(item.index);
-            });
-            layout->addWidget(btn);
-        }
-
-        layout->addStretch();
-
-        QPushButton *tcpipBtn = new QPushButton("📶 تفعيل ADB WiFi (منفذ 5555)", sidebar);
-        tcpipBtn->setProperty("class", "SecondaryBtn");
-        connect(tcpipBtn, &QPushButton::clicked, this, [=]() {
-            appendLog("تفعيل وضع الاتصال اللاسلكي على المنفذ 5555...", "INFO");
-            runAdbCommand({"tcpip", "5555"}, "تم فتح المنفذ 5555 على الهاتف.");
-        });
-        layout->addWidget(tcpipBtn);
-
-        QPushButton *restartAdbBtn = new QPushButton("🛠️ إعادة تشغيل خادم ADB", sidebar);
-        restartAdbBtn->setProperty("class", "SecondaryBtn");
-        connect(restartAdbBtn, &QPushButton::clicked, this, [=]() {
+        // 1. الصفحة الرئيسية الجديدة بنمط Escrcpy
+        EscrcpyHomePage::Callbacks homeCb;
+        homeCb.log = mainLogger;
+        homeCb.navigateTo = [this](const QString &route) { navigateByRoute(route); };
+        homeCb.launchScrcpy = [this]() { launchWirelessScreenMirror(); };
+        homeCb.runAdb = [this](const QStringList &args, const QString &okMsg) {
+            runAdbCommand(args, okMsg);
+        };
+        homeCb.restartAdbServer = [this]() {
             appendLog("جاري إعادة تشغيل خادم ADB...", "WARN");
             runAdbSequence({
                 {{"kill-server"}, "إيقاف خادم ADB...", ""},
                 {{"start-server"}, "تشغيل خادم ADB من جديد...", "تم إعادة تشغيل خادم ADB بنجاح."}
             });
+        };
+
+        m_homePage = new EscrcpyHomePage(homeCb, this);
+        addPageNode("لوحة الأجهزة", m_homePage, ElaIconType::House);
+        m_routeWidgets["home"] = m_homePage;
+
+        // 2. الوكيل الذكي
+        auto *aiWrapped = new LabFluentPage(
+            "مهندس الصيانة الذكي (AI Agent)",
+            "تشخيص الأعطال وتنفيذ أوامر الصيانة عبر 14 أداة متكاملة مع تحليل الشاشة Vision.",
+            new AiRepairAgentPage(getAdbExecutablePath(), mainLogger, this),
+            false, this);
+        addPageNode("الوكيل الذكي (AI)", aiWrapped, ElaIconType::AtomSimple);
+        m_routeWidgets["ai"] = aiWrapped;
+
+        // 3. فئة مختبرات الصيانة
+        QString catLabKey;
+        addCategoryNode("مختبرات الصيانة", catLabKey);
+
+        auto *mtkWrapped = new LabFluentPage(
+            "مختبر المعالجات والروم (MTK / EDL / Payload / ABE)",
+            "التفليش وسحب الأقسام في وضع BROM و Qualcomm 9008 واستخراج payload.bin وفك ملفات .ab.",
+            new MtkEdlLabPage(mainLogger, this),
+            true, this);
+        addPageNode("مختبر MTK و EDL", mtkWrapped, ElaIconType::Aperture);
+        m_routeWidgets["mtk"] = mtkWrapped;
+
+        auto *uadWrapped = new LabFluentPage(
+            "منظّف حزم النظام الذكي (UAD-NG)",
+            "فحص وتصنيف وإزالة التطبيقات المثبتة مسبقاً بأمان مع إمكانية الاستعادة الفورية.",
+            new UadDebloaterPage(mainLogger, this),
+            false, this);
+        addPageNode("منظّف النظام UAD", uadWrapped, ElaIconType::BoxCheck);
+        m_routeWidgets["uad"] = uadWrapped;
+
+        // 4. مجموعة أدوات الهاتف والواتساب (جميع صفحاتك الـ 8 الأصلية بأسمائها الحقيقية)
+        addExpanderNode("أدوات الهاتف والبيانات", m_expDevicesKey, ElaIconType::CabinetFiling);
+
+        auto *dashWrapped = new LabFluentPage("معلومات الهاتف والتحكم", "قراءة مواصفات العتاد والبطارية والتحكم في أوضاع الإقلاع.", createDashboardPage(), true, this);
+        addPageNode("معلومات الجهاز", dashWrapped, m_expDevicesKey, ElaIconType::ChartMixed);
+        m_routeWidgets["dashboard"] = dashWrapped;
+
+        auto *waWrapped = new LabFluentPage("مركز الواتساب الشامل", "النقل بدون روت، نقل الجلسة الكاملة، الأرشفة وعارض المحادثات الأوفلاين.", createWhatsAppHubPage(), true, this);
+        addPageNode("مركز الواتساب", waWrapped, m_expDevicesKey, ElaIconType::Envelope);
+        m_routeWidgets["wa"] = waWrapped;
+
+        auto *backupWrapped = new LabFluentPage("بيانات وحزم data/data ومحرر XML", "فك وترتيب .ab وتعديل XML وضغط ZIP وحقن data/data.", createBackupRestorePage(), true, this);
+        addPageNode("بيانات data/data", backupWrapped, m_expDevicesKey, ElaIconType::FileArrowDown);
+        m_routeWidgets["backup"] = backupWrapped;
+
+        auto *appsWrapped = new LabFluentPage("مدير التطبيقات (APK)", "تثبيت ملفات APK وحذف وإدارة حزم النظام.", createAppManagerPage(), true, this);
+        addPageNode("مدير التطبيقات", appsWrapped, m_expDevicesKey, ElaIconType::Cards);
+        m_routeWidgets["apps"] = appsWrapped;
+
+        auto *filesWrapped = new LabFluentPage("نقل وسحب الملفات (Push & Pull)", "نقل وسحب الملفات والمجلدات بين الكمبيوتر والهاتف.", createFileTransferPage(), true, this);
+        addPageNode("نقل الملفات", filesWrapped, m_expDevicesKey, ElaIconType::FolderOpen);
+        m_routeWidgets["files"] = filesWrapped;
+
+        auto *wirelessWrapped = new LabFluentPage("الربط اللاسلكي وعرض الشاشة", "الإقران بالرمز السري وتصحيح الاتصال اللاسلكي وبث الشاشة عبر Scrcpy.", createWirelessControlPage(), true, this);
+        addPageNode("اللاسلكي والشاشة", wirelessWrapped, m_expDevicesKey, ElaIconType::Bluetooth);
+        m_routeWidgets["wireless"] = wirelessWrapped;
+
+        auto *bridgeWrapped = new LabFluentPage("التطبيق الوسيط (AT-Bridge v2.0)", "الاتصال والتحكم المباشر ونقل الملفات وسحب الحزم عبر الشبكة المحلية.", createLocalBridgePage(), true, this);
+        addPageNode("التطبيق الوسيط", bridgeWrapped, m_expDevicesKey, ElaIconType::LocationArrow);
+        m_routeWidgets["bridge"] = bridgeWrapped;
+
+        auto *shellWrapped = new LabFluentPage("أوامر Shell المتقدمة", "موجه أوامر ADB/Shell الحر مع الاختصارات الجاهزة.", createShellTerminalPage(), true, this);
+        addPageNode("أوامر Shell", shellWrapped, m_expDevicesKey, ElaIconType::Code);
+        m_routeWidgets["shell"] = shellWrapped;
+
+        expandNavigationNode(m_expDevicesKey);
+
+        // 5. الصفحات المثبتة في أسفل القائمة الجانبية (Footer)
+        auto *pluginsWrapped = new LabFluentPage(
+            "الإضافات الديناميكية والمكتبات (Plugins)",
+            "إضافة سكربتات Python / PowerShell / EXE / ZIP وتثبيت مكتبات pip و .whl و .dll بدون إعادة البناء.",
+            new PluginManagerPage(mainLogger, this),
+            false, this);
+        addFooterNode("الإضافات والمكتبات", pluginsWrapped, m_pluginsFooterKey, 0, ElaIconType::PlugCirclePlus);
+        m_routeWidgets["plugins"] = pluginsWrapped;
+
+        auto *runtimeWrapped = new LabFluentPage(
+            "مركز البيئات والمحركات (Runtime Center)",
+            "فحص وإصلاح بيئة Python المحمولة و Java JRE وفهرسة لودرات Qualcomm وتعريفات USB.",
+            new RuntimeCenterPage(mainLogger, this),
+            true, this);
+        addFooterNode("مركز البيئات", runtimeWrapped, m_runtimeFooterKey, 0, ElaIconType::GearComplex);
+        m_routeWidgets["runtime"] = runtimeWrapped;
+
+        connect(this, &MainWindow::userInfoCardClicked, this, [this]() {
+            navigateByRoute("home");
         });
-        layout->addWidget(restartAdbBtn);
 
-        QLabel *footerVer = new QLabel("AbdullahTool • Gemini Dark UI", sidebar);
-        footerVer->setAlignment(Qt::AlignCenter);
-        footerVer->setStyleSheet("color: #8E918F; font-size: 11px; margin-top: 6px;");
-        layout->addWidget(footerVer);
+        m_suggestBox->addSuggestion(getNavigationSuggestDataList());
+    }
 
-        return sidebar;
+    void initThemeSync() {
+        auto applyUnifiedTheme = [](ElaThemeType::ThemeMode mode) {
+            qApp->setStyleSheet(FluentThemeHelper::buildUnifiedStylesheet(mode));
+        };
+        applyUnifiedTheme(eTheme->getThemeMode());
+        connect(eTheme, &ElaTheme::themeModeChanged, this, applyUnifiedTheme);
     }
 
     // --- الصفحة 0: معلومات الهاتف والتحكم ---
@@ -1924,7 +1920,6 @@ private:
                 QMessageBox::warning(this, "تنبيه", "أدخل عنوان IP والمنفذ الرئيسي للاتصال!");
                 return;
             }
-            wifiIpInput->setText(addr);
             appendLog("جاري الاتصال لاسلكياً بـ " + addr + " ...", "INFO");
             QProcess *proc = new QProcess(this);
             connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [=](int, QProcess::ExitStatus) {
@@ -2050,7 +2045,7 @@ private:
         QPushButton *wGoDataBtn = new QPushButton("🧬 حقن متقدم وتوقيع (.ab)", page);
         wGoDataBtn->setProperty("class", "SecondaryBtn");
         connect(wGoDataBtn, &QPushButton::clicked, this, [=]() {
-            pagesStack->setCurrentIndex(2); // الانتقال لتبويب حقن data/data وتعديل التوقيع
+            navigateByRoute("backup"); // الانتقال لتبويب حقن data/data وتعديل التوقيع
         });
 
         opsRow->addWidget(wInstallBtn);
@@ -2934,75 +2929,6 @@ private:
         return page;
     }
 
-    // --- لوحة سجل العمليات السفلية (مصححة لمنع اختفاء الأسطر الأخيرة عند الامتلاء) ---
-    QWidget* createConsolePanel() {
-        QFrame *panel = new QFrame(this);
-        panel->setObjectName("Card");
-        QVBoxLayout *layout = new QVBoxLayout(panel);
-        layout->setContentsMargins(18, 12, 18, 12);
-        layout->setSpacing(8);
-
-        QHBoxLayout *topRow = new QHBoxLayout();
-        QLabel *logTitle = new QLabel("🖥️ سجل العمليات والمخرجات المباشر (Live Operation Log)", panel);
-        logTitle->setStyleSheet("font-size: 13px; font-weight: bold; color: #A8C7FA;");
-
-        operationProgress = new QProgressBar(panel);
-        operationProgress->setFixedWidth(180);
-        operationProgress->setFixedHeight(12);
-        operationProgress->setRange(0, 100);
-        operationProgress->setValue(100);
-        operationProgress->setTextVisible(false);
-
-        QPushButton *clearBtn = new QPushButton("🧹 مسح السجل", panel);
-        clearBtn->setProperty("class", "SecondaryBtn");
-
-        topRow->addWidget(logTitle);
-        topRow->addStretch();
-        topRow->addWidget(operationProgress);
-        topRow->addWidget(clearBtn);
-        layout->addLayout(topRow);
-
-        consoleBox = new QTextEdit(panel);
-        consoleBox->setReadOnly(true);
-        consoleBox->setLayoutDirection(Qt::LeftToRight);
-        // ضبط الهامش الداخلي برمجياً بدلاً من CSS padding لحل مشكلة قص الأسطر الأخيرة في Qt
-        consoleBox->document()->setDocumentMargin(10);
-        consoleBox->document()->setMaximumBlockCount(2000);
-
-        consoleBox->setStyleSheet(R"(
-            QTextEdit {
-                background-color: #131314;
-                color: #6DD58C;
-                border: 1px solid #282A2C;
-                border-radius: 10px;
-                font-family: 'IBM Plex Sans Arabic', 'Consolas', monospace;
-                font-size: 12px;
-                padding: 0px;
-            }
-            QScrollBar:vertical {
-                background: #18191B;
-                width: 10px;
-                margin: 2px;
-                border-radius: 5px;
-            }
-            QScrollBar::handle:vertical {
-                background: #333537;
-                min-height: 24px;
-                border-radius: 5px;
-            }
-            QScrollBar::handle:vertical:hover {
-                background: #A8C7FA;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0px;
-            }
-        )");
-
-        connect(clearBtn, &QPushButton::clicked, consoleBox, &QTextEdit::clear);
-        layout->addWidget(consoleBox, 1);
-
-        return panel;
-    }
     
   // ============================================================================
     // الصفحة 7: مدير ونقل الواتساب الشامل (نقل أندرويد + جلسة كاملة + أرشفة وعارض)
@@ -3988,7 +3914,8 @@ private:
         runAdbSequence(sequence);
     }
 
-    void appendLog(const QString &message, const QString &level = "INFO") {
+void appendLog(const QString &message, const QString &level = "INFO") {
+        if (!consoleBox) return;
         QString timeStr = QDateTime::currentDateTime().toString("HH:mm:ss");
         QString color = "#A8C7FA";
         QString icon = "▶";
@@ -4005,9 +3932,15 @@ private:
                            .arg(timeStr, color, icon, message.toHtmlEscaped());
 
         consoleBox->append(html);
-        // تحريك المؤشر دائماً إلى نهاية السجل لإظهار الأسطر الأخيرة بالكامل
         consoleBox->moveCursor(QTextCursor::End);
         consoleBox->ensureCursorVisible();
+
+        if (m_statusText) {
+            m_statusText->setText(message.left(110));
+        }
+        if (level == "ERROR" && m_logDock && !m_logDock->isVisible()) {
+            m_logDock->show();
+        }
     }
     
     void runAdbSequence(const QList<AdbStep> &steps) {
@@ -4159,6 +4092,9 @@ private:
 // ============================================================================
 int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
+
+    eApp->init();
+    eTheme->setThemeMode(ElaThemeType::Dark);
 
     setupGeminiTypography(app);
 
