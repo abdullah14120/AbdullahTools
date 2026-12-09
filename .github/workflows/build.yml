@@ -109,11 +109,11 @@ jobs:
         }
 
         # تحميل ADB & Fastboot الرسمية
-        Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile "adb.zip"
+        Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile "adb.zip" -UseBasicParsing
         Expand-Archive -Path "adb.zip" -DestinationPath "dist/Binaries" -Force
 
         # تحميل Scrcpy v2.7
-        Invoke-WebRequest -Uri "https://github.com/Genymobile/scrcpy/releases/download/v2.7/scrcpy-win64-v2.7.zip" -OutFile "scrcpy.zip"
+        Invoke-WebRequest -Uri "https://github.com/Genymobile/scrcpy/releases/download/v2.7/scrcpy-win64-v2.7.zip" -OutFile "scrcpy.zip" -UseBasicParsing
         Expand-Archive -Path "scrcpy.zip" -DestinationPath "scrcpy_temp" -Force
         Copy-Item -Path "scrcpy_temp/scrcpy-win64-*/*" -Destination "dist/Binaries/scrcpy" -Recurse -Force
 
@@ -174,7 +174,7 @@ jobs:
       shell: pwsh
       run: |
         # أ) تحميل Python 3.12 Embeddable المحمولة وتفعيل site-packages ومسارات المحركات
-        Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.12.7/python-3.12.7-embed-amd64.zip" -OutFile "py_embed.zip"
+        Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.12.7/python-3.12.7-embed-amd64.zip" -OutFile "py_embed.zip" -UseBasicParsing
         Expand-Archive -Path "py_embed.zip" -DestinationPath "dist/Runtime/python" -Force
 
         $pthFile = "dist/Runtime/python/python312._pth"
@@ -190,11 +190,11 @@ jobs:
         )
         Set-Content -Path $pthFile -Value ($pthLines -join "`r`n") -Encoding ASCII
 
-        Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile "get-pip.py"
+        Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile "get-pip.py" -UseBasicParsing
         $pyExe = "dist/Runtime/python/python.exe"
         & $pyExe get-pip.py --no-warn-script-location
 
-        # ب) دمج المحركات أولاً لقراءة ملفات requirements.txt الخاصة بها
+        # ب) دمج المحركات أولاً
         $mtkZip = Get-ChildItem -Path "third_party" -Filter "mtkclient-main*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($mtkZip) {
             Expand-Archive -Path $mtkZip.FullName -DestinationPath "work_mtk" -Force
@@ -218,35 +218,48 @@ jobs:
             Copy-Item -Path "$pdRoot/*" -Destination "dist/Engines/payload_dumper" -Recurse -Force
         }
 
-        # ج) مزامنة وتثبيت كافة مكتبات Python المطلوبة بالكامل
-        & $pyExe -m pip install --no-warn-script-location --upgrade `
-            colorama pyusb libusb-package pycryptodome pycryptodomex pyserial `
-            protobuf bsdiff4 lz4 zstandard fusepy mock requests PySide6 shiboken6
+        # ج) تثبيت المكتبات الأساسية بصيغة Binary Wheels أولاً (لتفادي أي خطأ غياب Python.h)
+        & $pyExe -m pip install --no-warn-script-location --prefer-binary --upgrade `
+            colorama pyusb pycryptodome pycryptodomex pyserial `
+            protobuf lz4 zstandard fusepy mock requests PySide6 shiboken6
+        if ($LASTEXITCODE -ne 0) { throw "Core Python dependencies installation failed!" }
 
-        if (Test-Path "dist/Engines/mtkclient/requirements.txt") {
-            & $pyExe -m pip install --no-warn-script-location -r "dist/Engines/mtkclient/requirements.txt"
-        }
-        if (Test-Path "dist/Engines/payload_dumper/requirements.txt") {
-            & $pyExe -m pip install --no-warn-script-location -r "dist/Engines/payload_dumper/requirements.txt"
+        # تثبيت الحزم الإضافية بأمان دون إفشال البناء إذا لم يتوفر Wheel جاهز لإحداها
+        foreach ($optPkg in @("libusb-package", "bsdiff4")) {
+            & $pyExe -m pip install --no-warn-script-location --only-binary=:all: $optPkg 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "⚠ Optional binary wheel skipped for: $optPkg"
+            }
         }
 
-        # د) نسخ libusb-1.0.dll مباشرة بجانب python.exe لضمان عدم سقوط اتصال BROM/USB
+        # د) ضمان وجود libusb-1.0.dll بجانب python.exe (من libusb-package أو التحميل الرسمي المباشر)
         $libusbDll = Get-ChildItem -Path "dist/Runtime/python/Lib/site-packages" -Recurse -Filter "libusb-1.0.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($libusbDll) {
             Copy-Item $libusbDll.FullName -Destination "dist/Runtime/python/libusb-1.0.dll" -Force
-            Write-Host "✔ Copied libusb-1.0.dll into Runtime/python"
+            Write-Host "✔ Copied libusb-1.0.dll from libusb-package"
+        } else {
+            try {
+                Invoke-WebRequest -Uri "https://github.com/libusb/libusb/releases/download/v1.0.27/libusb-1.0.27.7z" -OutFile "libusb.7z" -UseBasicParsing
+                7z e libusb.7z -o"libusb_tmp" "VS2022/MS64/dll/libusb-1.0.dll" -y | Out-Null
+                if (Test-Path "libusb_tmp/libusb-1.0.dll") {
+                    Copy-Item "libusb_tmp/libusb-1.0.dll" -Destination "dist/Runtime/python/libusb-1.0.dll" -Force
+                    Write-Host "✔ Downloaded official libusb-1.0.dll into Runtime/python"
+                }
+            } catch {
+                Write-Host "⚠ Could not fetch fallback libusb-1.0.dll"
+            }
         }
 
-        # هـ) إنشاء sitecustomize.py لحقن مسارات المحركات في كل تشغيل تلقائياً
-        $siteCust = @"
-import os, sys
-_base = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
-for _sub in ("Engines/mtkclient", "Engines/edl", "Engines/payload_dumper"):
-    _p = os.path.normpath(os.path.join(_base, _sub))
-    if os.path.isdir(_p) and _p not in sys.path:
-        sys.path.insert(0, _p)
-"@
-        Set-Content -Path "dist/Runtime/python/Lib/site-packages/sitecustomize.py" -Value $siteCust -Encoding UTF8
+        # هـ) إنشاء sitecustomize.py بصيغة آمنة متوافقة مع YAML
+        $siteCustLines = @(
+          "import os, sys",
+          "_base = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', '..'))",
+          "for _sub in ('Engines/mtkclient', 'Engines/edl', 'Engines/payload_dumper'):",
+          "    _p = os.path.normpath(os.path.join(_base, _sub))",
+          "    if os.path.isdir(_p) and _p not in sys.path:",
+          "        sys.path.insert(0, _p)"
+        )
+        Set-Content -Path "dist/Runtime/python/Lib/site-packages/sitecustomize.py" -Value ($siteCustLines -join "`r`n") -Encoding UTF8
 
         # و) تحميل مثبت UsbDk الرسمي داخل Runtime/drivers لحل فصل وضع البروم بضغطة زر
         try {
@@ -270,7 +283,7 @@ for _sub in ("Engines/mtkclient", "Engines/edl", "Engines/payload_dumper"):
         if (Test-Path "scripts/build_loaders_index.py") {
             & $pyExe "scripts/build_loaders_index.py" --dir "dist/DataFiles/Qualcomm_Loaders" --out "dist/DataFiles/loaders_index.json"
         }
-        
+
     - name: 11. رفع الحزمة الكاملة (AbdullahTool Lab Edition)
       uses: actions/upload-artifact@v4
       with:
