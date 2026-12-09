@@ -20,6 +20,9 @@ find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
 set(ELAWIDGETTOOLS_BUILD_STATIC_LIB OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/ElaWidgetTools/ElaWidgetTools)
 
+# تصحيح نقص تضمين <QPoint> و <QIODevice> في ElaWidgetTools V3.0 مع Qt 6.6.2 / MSVC
+target_precompile_headers(ElaWidgetTools PRIVATE <QPoint> <QIODevice>)
+
 add_executable(AbdullahTool
     main.cpp
 )
