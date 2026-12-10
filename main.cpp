@@ -2135,9 +2135,12 @@ void setGlobalBusy(bool busy, const QString &hint = QString()) {
     }
 
     // --- دالة تشغيل بث شاشة الهاتف والتحكم بها عبر الكمبيوتر (Scrcpy Engine) ---
+    // --- دالة تشغيل بث شاشة الهاتف والتحكم بها عبر الكمبيوتر (Scrcpy Engine) ---
     void launchWirelessScreenMirror() {
         QString envRoot = LabRuntimeManager::instance().envDir();
         QString appDir = QCoreApplication::applicationDirPath();
+        QString scrcpyExe;
+
         QStringList possiblePaths = {
             envRoot + "/Binaries/scrcpy/scrcpy.exe",
             appDir  + "/Binaries/scrcpy/scrcpy.exe",
