@@ -71,6 +71,10 @@ public:
 
     ~MtkBromGuardPanel() override {
         stopHoldProcess();
+        if (m_fixProc && m_fixProc->state() != QProcess::NotRunning) {
+            m_fixProc->kill();
+            m_fixProc->waitForFinished(1000);
+        }
     }
 
     // ربط خيارات Preloader / DA / --crash من تبويب MTK بمحرك الالتقاط
@@ -99,6 +103,7 @@ public:
     }
 
     void stopHoldProcess() {
+        ++m_nativeSessionId;
         m_cancelNativeCatch.store(true);
         if (m_nativeThread.joinable()) {
             m_nativeThread.join();
@@ -411,6 +416,7 @@ print(json.dumps({
             "background-color: #3B2F0B; color: #FCD34D; border: 1px solid #854D0E; "
             "border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: bold;");
 
+        if (m_nativeCatchBtn) m_nativeCatchBtn->setEnabled(false);
         m_holdBtn->setEnabled(false);
         m_stopHoldBtn->setEnabled(true);
 
@@ -454,6 +460,7 @@ print(json.dumps({
         connect(m_holdProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
                 [this](int code, QProcess::ExitStatus) {
             if (m_holdProc) { m_holdProc->deleteLater(); m_holdProc = nullptr; }
+            if (m_nativeCatchBtn) m_nativeCatchBtn->setEnabled(true);
             m_holdBtn->setEnabled(true);
             m_stopHoldBtn->setEnabled(false);
 
@@ -505,7 +512,7 @@ print(json.dumps({
         });
         m_comTimer->start(800);
     }
-    
+
     // =========================================================================
     // محرك المصافحة الأصلية بـ C++ عبر Win32 Serial (4 بايت + HW_CODE + WDT Off)
     // =========================================================================
@@ -669,7 +676,7 @@ print(json.dumps({
         m_bromHeld = false;
         m_cancelNativeCatch.store(false);
         const uint64_t sid = ++m_nativeSessionId;
-        
+
         m_nativeCatchBtn->setEnabled(false);
         m_holdBtn->setEnabled(false);
         m_stopHoldBtn->setEnabled(true);
@@ -686,7 +693,7 @@ print(json.dumps({
         QStringList baselineList = enumerateSerialPortsWin32();
         QSet<QString> baseline(baselineList.begin(), baselineList.end());
 
-        m_nativeThread = std::thread([this, baseline]() {
+        m_nativeThread = std::thread([this, baseline, sid]() {
             QString caughtPort;
             HANDLE hPort = INVALID_HANDLE_VALUE;
 
@@ -710,7 +717,8 @@ print(json.dumps({
             }
 
             if (hPort == INVALID_HANDLE_VALUE) {
-                QMetaObject::invokeMethod(this, [this]() {
+                QMetaObject::invokeMethod(this, [this, sid]() {
+                    if (sid != m_nativeSessionId.load()) return;
                     if (m_nativeThread.joinable()) m_nativeThread.join();
                     m_nativeCatchBtn->setEnabled(true);
                     m_holdBtn->setEnabled(true);
@@ -757,7 +765,8 @@ print(json.dumps({
             CloseHandle(hPort);
 
             // 4. تحديث الواجهة والسجل بالنتائج التفصيلية
-            QMetaObject::invokeMethod(this, [this, caughtPort, hsOk, hwOk, hwCode, cfgOk, targetCfg, wdtOk, wdtStatus]() {
+            QMetaObject::invokeMethod(this, [this, sid, caughtPort, hsOk, hwOk, hwCode, cfgOk, targetCfg, wdtOk, wdtStatus]() {
+                if (sid != m_nativeSessionId.load()) return;
                 if (m_nativeThread.joinable()) m_nativeThread.join();
                 m_nativeCatchBtn->setEnabled(true);
                 m_holdBtn->setEnabled(true);
