@@ -1,9 +1,19 @@
-name: Build AbdullahTool Lab Edition (Full Multi-Runtime)
+name: Build AbdullahTool (Hybrid Core & LabPack)
 
 on:
   push:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'نوع البناء المطلوب'
+        required: true
+        default: 'core'
+        type: choice
+        options:
+          - core
+          - lab_pack
+          - full
 
 jobs:
   build:
@@ -13,104 +23,61 @@ jobs:
     - name: 1. جلب كود المشروع
       uses: actions/checkout@v4
 
-    - name: 2. تثبيت مكتبة Qt 6.6.2
+    # =========================================================================
+    # المسار الأول: بناء النواة التنفيذية (Core: C++ / Qt 6 / ElaWidgetTools)
+    # =========================================================================
+    - name: 2. تثبيت مكتبة Qt 6.6.2 (لنواة Core و Full فقط)
+      if: github.event_name == 'push' || inputs.build_mode == 'core' || inputs.build_mode == 'full'
       uses: jurplel/install-qt-action@v4
       with:
         version: '6.6.2'
         arch: 'win64_msvc2019_64'
 
-    - name: 3. تجهيز بيئة Rust (لبناء uad-cli.exe)
-      uses: dtolnay/rust-toolchain@stable
-
-    - name: 4. تجهيز Java 21 (لبناء abe.jar و JRE محمول عبر jlink)
-      uses: actions/setup-java@v4
-      with:
-        distribution: 'temurin'
-        java-version: '21'
-
-    - name: 5. تجهيز Python 3.12 (لفحص السكربتات وفهرسة اللودرات)
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-
-    - name: 6. بناء AbdullahTool.exe عبر CMake و MSVC
+    - name: 3. بناء AbdullahTool.exe و ElaWidgetTools.dll عبر CMake و MSVC
+      if: github.event_name == 'push' || inputs.build_mode == 'core' || inputs.build_mode == 'full'
       shell: pwsh
       run: |
         if (-not (Test-Path "third_party/ElaWidgetTools/ElaWidgetTools/CMakeLists.txt")) {
             New-Item -ItemType Directory -Force -Path "third_party" | Out-Null
             git clone --depth 1 https://github.com/Liniyous/ElaWidgetTools.git third_party/ElaWidgetTools
         }
+
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
         $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
         if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found!" }
 
-        cmd /c "`"$vcvars`" && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release"
+        cmd /c "`"$vcvars`" && cmake -B build && cmake --build build --config Release"
         if ($LASTEXITCODE -ne 0) { throw "CMake build failed!" }
 
-    - name: 7. تجهيز هيكل المجلدات وملفات Qt والخطوط و ADB و Scrcpy
+    - name: 4. تجهيز حزمة النواة dist_core (Exe + Ela + Qt + Fonts)
+      if: github.event_name == 'push' || inputs.build_mode == 'core' || inputs.build_mode == 'full'
       shell: pwsh
       run: |
-        $dirs = @(
-          "dist/Runtime/python",
-          "dist/Runtime/drivers",
-          "dist/Binaries/platform-tools",
-          "dist/Binaries/scrcpy",
-          "dist/Engines/mtkclient",
-          "dist/Engines/mtkclient_installer",
-          "dist/Engines/payload_dumper",
-          "dist/Engines/edl",
-          "dist/DataFiles/Qualcomm_Loaders",
-          "dist/DataFiles/MTK_Loaders",
-          "dist/Workspaces/Backups",
-          "dist/Workspaces/Dumps",
-          "dist/Workspaces/Reports",
-          "dist/Workspaces/Extracted_Payloads",
-          "dist/scripts",
-          "dist/Plugins",
-          "dist/fonts"
-        )
-        foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+        New-Item -ItemType Directory -Force -Path "dist_core/fonts" | Out-Null
 
-        # نسخ الملف التنفيذي الرئيسي
         $exePath = Get-ChildItem -Path "build" -Recurse -Filter "AbdullahTool.exe" | Select-Object -First 1 -ExpandProperty FullName
         if (-not $exePath) { throw "AbdullahTool.exe not found!" }
-        Copy-Item $exePath -Destination "dist/" -Force
-        
-        $elaDll = Get-ChildItem -Path "build" -Recurse -Filter "ElaWidgetTools.dll" | Select-Object -First 1 -ExpandProperty FullName
-        if ($elaDll) {
-            Copy-Item $elaDll -Destination "dist/" -Force
-            Write-Host "✔ Copied ElaWidgetTools.dll"
-        } else {
-            throw "ElaWidgetTools.dll not found in build output!"
-        }
+        Copy-Item $exePath -Destination "dist_core/" -Force
 
-        # جلب مكتبات تشغيل Qt 6 بأمان (عبر PATH أو المتغيرات أو البحث المباشر)
+        $elaDll = Get-ChildItem -Path "build" -Recurse -Filter "ElaWidgetTools.dll" | Select-Object -First 1 -ExpandProperty FullName
+        if (-not $elaDll) { throw "ElaWidgetTools.dll not found!" }
+        Copy-Item $elaDll -Destination "dist_core/" -Force
+
         $qtBin = (Get-Command windeployqt.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
-        if (-not $qtBin -and $env:Qt6_DIR) {
-            $candidate = Join-Path $env:Qt6_DIR "bin\windeployqt.exe"
-            if (Test-Path $candidate) { $qtBin = $candidate }
-        }
         if (-not $qtBin -and $env:QT_ROOT_DIR) {
-            $candidate = Join-Path $env:QT_ROOT_DIR "bin\windeployqt.exe"
-            if (Test-Path $candidate) { $qtBin = $candidate }
+            $cand = Join-Path $env:QT_ROOT_DIR "bin\windeployqt.exe"
+            if (Test-Path $cand) { $qtBin = $cand }
         }
         if (-not $qtBin) {
             $qtBin = (Get-ChildItem -Path "D:\a" -Recurse -Filter "windeployqt.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName)
         }
         if ($qtBin -and (Test-Path $qtBin)) {
-            Write-Host "Using windeployqt: $qtBin"
-            & $qtBin --release --no-translations dist/AbdullahTool.exe
+            & $qtBin --release --no-translations dist_core/AbdullahTool.exe
         } else {
             throw "windeployqt.exe not found!"
         }
 
-        # نسخ سكربت فهرسة اللودرات
-        if (Test-Path "scripts/build_loaders_index.py") {
-            Copy-Item "scripts/build_loaders_index.py" -Destination "dist/scripts/" -Force
-        }
-
-        # تحميل خطوط IBM Plex Sans Arabic
         $fontUrls = @{
             "IBMPlexSansArabic-Regular.ttf"  = "https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexsansarabic/IBMPlexSansArabic-Regular.ttf"
             "IBMPlexSansArabic-Medium.ttf"   = "https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexsansarabic/IBMPlexSansArabic-Medium.ttf"
@@ -118,19 +85,66 @@ jobs:
             "IBMPlexSansArabic-Bold.ttf"     = "https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexsansarabic/IBMPlexSansArabic-Bold.ttf"
         }
         foreach ($name in $fontUrls.Keys) {
-            try { Invoke-WebRequest -Uri $fontUrls[$name] -OutFile "dist/fonts/$name" -UseBasicParsing } catch {}
+            try { Invoke-WebRequest -Uri $fontUrls[$name] -OutFile "dist_core/fonts/$name" -UseBasicParsing } catch {}
         }
 
-        # تحميل ADB & Fastboot الرسمية
-        Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile "adb.zip" -UseBasicParsing
-        Expand-Archive -Path "adb.zip" -DestinationPath "dist/Binaries" -Force
+    # =========================================================================
+    # المسار الثاني: بناء حزمة البيئات والمحركات الكاملة (LabPack و Full فقط)
+    # =========================================================================
+    - name: 5. تجهيز بيئة Rust (لبناء uad-cli.exe)
+      if: github.event_name == 'workflow_dispatch' && (inputs.build_mode == 'lab_pack' || inputs.build_mode == 'full')
+      uses: dtolnay/rust-toolchain@stable
 
-        # تحميل Scrcpy v2.7
+    - name: 6. تجهيز Java 21 (لبناء abe.jar و JRE محمول)
+      if: github.event_name == 'workflow_dispatch' && (inputs.build_mode == 'lab_pack' || inputs.build_mode == 'full')
+      uses: actions/setup-java@v4
+      with:
+        distribution: 'temurin'
+        java-version: '21'
+
+    - name: 7. تجهيز Python 3.12
+      if: github.event_name == 'workflow_dispatch' && (inputs.build_mode == 'lab_pack' || inputs.build_mode == 'full')
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: 8. تجهيز هيكل dist_env وتحميل ADB و Scrcpy
+      if: github.event_name == 'workflow_dispatch' && (inputs.build_mode == 'lab_pack' || inputs.build_mode == 'full')
+      shell: pwsh
+      run: |
+        $dirs = @(
+          "dist_env/Runtime/python",
+          "dist_env/Runtime/drivers",
+          "dist_env/Binaries/platform-tools",
+          "dist_env/Binaries/scrcpy",
+          "dist_env/Engines/mtkclient",
+          "dist_env/Engines/mtkclient_installer",
+          "dist_env/Engines/payload_dumper",
+          "dist_env/Engines/edl",
+          "dist_env/DataFiles/Qualcomm_Loaders",
+          "dist_env/DataFiles/MTK_Loaders",
+          "dist_env/Plugins",
+          "dist_env/Workspaces/Backups",
+          "dist_env/Workspaces/Dumps",
+          "dist_env/Workspaces/Reports",
+          "dist_env/Workspaces/Extracted_Payloads",
+          "dist_env/scripts"
+        )
+        foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+
+        if (Test-Path "scripts/build_loaders_index.py") {
+            Copy-Item "scripts/build_loaders_index.py" -Destination "dist_env/scripts/" -Force
+        }
+
+        Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile "adb.zip" -UseBasicParsing
+        Expand-Archive -Path "adb.zip" -DestinationPath "dist_env/Binaries" -Force
+
         Invoke-WebRequest -Uri "https://github.com/Genymobile/scrcpy/releases/download/v2.7/scrcpy-win64-v2.7.zip" -OutFile "scrcpy.zip" -UseBasicParsing
         Expand-Archive -Path "scrcpy.zip" -DestinationPath "scrcpy_temp" -Force
-        Copy-Item -Path "scrcpy_temp/scrcpy-win64-*/*" -Destination "dist/Binaries/scrcpy" -Recurse -Force
+        Copy-Item -Path "scrcpy_temp/scrcpy-win64-*/*" -Destination "dist_env/Binaries/scrcpy" -Recurse -Force
 
-    - name: 8. بناء UAD-NG (Rust uad-cli.exe) ونسخ قاعدة uad_lists.json
+    - name: 9. بناء UAD-NG (uad-cli.exe + uad_lists.json)
+      if: github.event_name == 'workflow_dispatch' && (inputs.build_mode == 'lab_pack' || inputs.build_mode == 'full')
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force -Path "work_uad" | Out-Null
@@ -142,19 +156,15 @@ jobs:
             git clone --depth 1 https://github.com/Universal-Debloater-Alliance/universal-android-debloater-next-generation.git work_uad/src
             $uadRoot = (Resolve-Path "work_uad/src").Path
         }
-
-        Copy-Item "$uadRoot/resources/assets/uad_lists.json" -Destination "dist/DataFiles/uad_lists.json" -Force
+        Copy-Item "$uadRoot/resources/assets/uad_lists.json" -Destination "dist_env/DataFiles/uad_lists.json" -Force
         Push-Location $uadRoot
         cargo build --release -p uad-cli
         Pop-Location
-
         $uadExe = Get-ChildItem -Path "$uadRoot/target/release" -Filter "uad-cli.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($uadExe) {
-            Copy-Item $uadExe.FullName -Destination "dist/Binaries/uad-cli.exe" -Force
-            Write-Host "✔ Built uad-cli.exe & copied uad_lists.json"
-        }
+        if ($uadExe) { Copy-Item $uadExe.FullName -Destination "dist_env/Binaries/uad-cli.exe" -Force }
 
-    - name: 9. بناء Android Backup Extractor (abe.jar) وتوليد JRE محمول مصغّر
+    - name: 10. بناء abe.jar وتوليد JRE المحمول
+      if: github.event_name == 'workflow_dispatch' && (inputs.build_mode == 'lab_pack' || inputs.build_mode == 'full')
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force -Path "work_abe" | Out-Null
@@ -166,31 +176,23 @@ jobs:
             git clone --depth 1 https://github.com/nelenkov/android-backup-extractor.git work_abe/src
             $abeRoot = (Resolve-Path "work_abe/src").Path
         }
-
         Push-Location $abeRoot
         .\gradlew.bat --no-daemon build -x test
         Pop-Location
-
         $jar = Get-ChildItem -Path "$abeRoot/build/libs" -Filter "*.jar" -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
-        if ($jar) {
-            Copy-Item $jar.FullName -Destination "dist/Binaries/abe.jar" -Force
-            Write-Host "✔ Built abe.jar ($($jar.Name))"
-        }
+        if ($jar) { Copy-Item $jar.FullName -Destination "dist_env/Binaries/abe.jar" -Force }
 
-        # إنشاء بيئة JRE محمولة مصغّرة داخل dist/Runtime/jre لتشغيل abe.jar بدون تثبيت Java
         jlink --add-modules java.base,java.logging,java.xml,jdk.crypto.ec `
               --strip-debug --no-man-pages --no-header-files --compress=zip-6 `
-              --output "dist/Runtime/jre"
-        Write-Host "✔ Built portable minimal JRE in dist/Runtime/jre"
+              --output "dist_env/Runtime/jre"
 
-    - name: 10. تجهيز بيئة Python المحمولة ومزامنة كل المكتبات و libusb و UsbDk
+    - name: 11. تجهيز Python 3.12 المحمول وكامل المحركات والمكتبات و libusb و UsbDk
+      if: github.event_name == 'workflow_dispatch' && (inputs.build_mode == 'lab_pack' || inputs.build_mode == 'full')
       shell: pwsh
       run: |
-        # أ) تحميل Python 3.12 Embeddable المحمولة وتفعيل site-packages ومسارات المحركات
         Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.12.7/python-3.12.7-embed-amd64.zip" -OutFile "py_embed.zip" -UseBasicParsing
-        Expand-Archive -Path "py_embed.zip" -DestinationPath "dist/Runtime/python" -Force
+        Expand-Archive -Path "py_embed.zip" -DestinationPath "dist_env/Runtime/python" -Force
 
-        $pthFile = "dist/Runtime/python/python312._pth"
         $pthLines = @(
           "python312.zip",
           ".",
@@ -201,75 +203,60 @@ jobs:
           "..\..\Engines\payload_dumper",
           "import site"
         )
-        Set-Content -Path $pthFile -Value ($pthLines -join "`r`n") -Encoding ASCII
+        Set-Content -Path "dist_env/Runtime/python/python312._pth" -Value ($pthLines -join "`r`n") -Encoding ASCII
 
         Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile "get-pip.py" -UseBasicParsing
-        $pyExe = "dist/Runtime/python/python.exe"
+        $pyExe = "dist_env/Runtime/python/python.exe"
         & $pyExe get-pip.py --no-warn-script-location
 
-        # ب) دمج المحركات أولاً
+        # دمج المحركات
         $mtkZip = Get-ChildItem -Path "third_party" -Filter "mtkclient-main*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($mtkZip) {
             Expand-Archive -Path $mtkZip.FullName -DestinationPath "work_mtk" -Force
             $mtkRoot = (Get-ChildItem -Path "work_mtk" -Directory | Select-Object -First 1).FullName
-            Copy-Item -Path "$mtkRoot/*" -Destination "dist/Engines/mtkclient" -Recurse -Force
+            Copy-Item -Path "$mtkRoot/*" -Destination "dist_env/Engines/mtkclient" -Recurse -Force
         } else {
-            git clone --depth 1 https://github.com/bkerler/mtkclient.git dist/Engines/mtkclient
+            git clone --depth 1 https://github.com/bkerler/mtkclient.git dist_env/Engines/mtkclient
         }
 
         $mtkInstZip = Get-ChildItem -Path "third_party" -Filter "*mtkclient-windows-installer*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($mtkInstZip) {
             Expand-Archive -Path $mtkInstZip.FullName -DestinationPath "work_mtk_inst" -Force
             $instRoot = (Get-ChildItem -Path "work_mtk_inst" -Directory | Select-Object -First 1).FullName
-            Copy-Item -Path "$instRoot/*" -Destination "dist/Engines/mtkclient_installer" -Recurse -Force
+            Copy-Item -Path "$instRoot/*" -Destination "dist_env/Engines/mtkclient_installer" -Recurse -Force
         }
 
         $pdZip = Get-ChildItem -Path "third_party" -Filter "*payload_dumper*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($pdZip) {
             Expand-Archive -Path $pdZip.FullName -DestinationPath "work_pd" -Force
             $pdRoot = (Get-ChildItem -Path "work_pd" -Directory | Select-Object -First 1).FullName
-            Copy-Item -Path "$pdRoot/*" -Destination "dist/Engines/payload_dumper" -Recurse -Force
+            Copy-Item -Path "$pdRoot/*" -Destination "dist_env/Engines/payload_dumper" -Recurse -Force
         }
 
-        # ج) تثبيت أدوات البناء الأساسية ثم المكتبات الجاهزة (Binary Wheels) أولاً
+        # تثبيت كامل المكتبات بصيغة Wheels + fusepy بدون عزل
         & $pyExe -m pip install --no-warn-script-location --prefer-binary --upgrade `
             setuptools wheel colorama pyusb pycryptodome pycryptodomex pyserial `
             protobuf lz4 zstandard mock requests PySide6 shiboken6
-        if ($LASTEXITCODE -ne 0) { throw "Core Python dependencies installation failed!" }
+        if ($LASTEXITCODE -ne 0) { throw "Core Python dependencies failed!" }
 
-        # تثبيت fusepy (حزمة Python نقية بدون Wheel) مع تعطيل العزل لتوافقها مع python312._pth
         & $pyExe -m pip install --no-warn-script-location --no-build-isolation fusepy
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "⚠ fusepy skipped (only needed for WinFsp mount)"
-        }
-
-        # تثبيت الحزم الإضافية بأمان دون إفشال البناء إذا لم يتوفر Wheel جاهز لإحداها
         foreach ($optPkg in @("libusb-package", "bsdiff4")) {
             & $pyExe -m pip install --no-warn-script-location --only-binary=:all: $optPkg 2>$null
-            if ($LASTEXITCODE -ne 0) {
-                Write-Host "⚠ Optional binary wheel skipped for: $optPkg"
-            }
         }
 
-        # د) ضمان وجود libusb-1.0.dll بجانب python.exe (من libusb-package أو التحميل الرسمي المباشر)
-        $libusbDll = Get-ChildItem -Path "dist/Runtime/python/Lib/site-packages" -Recurse -Filter "libusb-1.0.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+        $libusbDll = Get-ChildItem -Path "dist_env/Runtime/python/Lib/site-packages" -Recurse -Filter "libusb-1.0.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($libusbDll) {
-            Copy-Item $libusbDll.FullName -Destination "dist/Runtime/python/libusb-1.0.dll" -Force
-            Write-Host "✔ Copied libusb-1.0.dll from libusb-package"
+            Copy-Item $libusbDll.FullName -Destination "dist_env/Runtime/python/libusb-1.0.dll" -Force
         } else {
             try {
                 Invoke-WebRequest -Uri "https://github.com/libusb/libusb/releases/download/v1.0.27/libusb-1.0.27.7z" -OutFile "libusb.7z" -UseBasicParsing
                 7z e libusb.7z -o"libusb_tmp" "VS2022/MS64/dll/libusb-1.0.dll" -y | Out-Null
                 if (Test-Path "libusb_tmp/libusb-1.0.dll") {
-                    Copy-Item "libusb_tmp/libusb-1.0.dll" -Destination "dist/Runtime/python/libusb-1.0.dll" -Force
-                    Write-Host "✔ Downloaded official libusb-1.0.dll into Runtime/python"
+                    Copy-Item "libusb_tmp/libusb-1.0.dll" -Destination "dist_env/Runtime/python/libusb-1.0.dll" -Force
                 }
-            } catch {
-                Write-Host "⚠ Could not fetch fallback libusb-1.0.dll"
-            }
+            } catch {}
         }
 
-        # هـ) إنشاء sitecustomize.py بصيغة آمنة متوافقة مع YAML
         $siteCustLines = @(
           "import os, sys",
           "_base = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', '..'))",
@@ -278,33 +265,59 @@ jobs:
           "    if os.path.isdir(_p) and _p not in sys.path:",
           "        sys.path.insert(0, _p)"
         )
-        Set-Content -Path "dist/Runtime/python/Lib/site-packages/sitecustomize.py" -Value ($siteCustLines -join "`r`n") -Encoding UTF8
+        Set-Content -Path "dist_env/Runtime/python/Lib/site-packages/sitecustomize.py" -Value ($siteCustLines -join "`r`n") -Encoding UTF8
 
-        # و) تحميل مثبت UsbDk الرسمي داخل Runtime/drivers لحل فصل وضع البروم بضغطة زر
         try {
             Invoke-WebRequest -Uri "https://github.com/daynix/UsbDk/releases/download/v1.00-22/UsbDk_1.0.22_x64.msi" `
-                              -OutFile "dist/Runtime/drivers/UsbDk_1.0.22_x64.msi" -UseBasicParsing
-            Write-Host "✔ Downloaded UsbDk_1.0.22_x64.msi"
-        } catch {
-            Write-Host "⚠ Could not download UsbDk MSI automatically"
-        }
+                              -OutFile "dist_env/Runtime/drivers/UsbDk_1.0.22_x64.msi" -UseBasicParsing
+        } catch {}
 
-        # ز) تثبيت whatsapp_backup_tools (إن وجد ملف .whl)
         $whl = Get-ChildItem -Path "third_party" -Filter "whatsapp_backup_tools*.whl" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($whl) {
-            & $pyExe -m pip install --no-warn-script-location "$($whl.FullName)"
-        }
+        if ($whl) { & $pyExe -m pip install --no-warn-script-location "$($whl.FullName)" }
 
-        # ح) نسخ وفهرسة لودرات Qualcomm
         if (Test-Path "third_party/qualcomm_loaders") {
-            Copy-Item -Path "third_party/qualcomm_loaders/*" -Destination "dist/DataFiles/Qualcomm_Loaders" -Recurse -Force
+            Copy-Item -Path "third_party/qualcomm_loaders/*" -Destination "dist_env/DataFiles/Qualcomm_Loaders" -Recurse -Force
         }
         if (Test-Path "scripts/build_loaders_index.py") {
-            & $pyExe "scripts/build_loaders_index.py" --dir "dist/DataFiles/Qualcomm_Loaders" --out "dist/DataFiles/loaders_index.json"
+            & $pyExe "scripts/build_loaders_index.py" --dir "dist_env/DataFiles/Qualcomm_Loaders" --out "dist_env/DataFiles/loaders_index.json"
         }
 
-    - name: 11. رفع الحزمة الكاملة (AbdullahTool Lab Edition)
+    # =========================================================================
+    # التغليف المضمون 100% بـ 7-Zip + اختبار سلامة + SHA256 + رفع بدون ضغط مزدوج
+    # =========================================================================
+    - name: 12. ضغط وفحص الحزمة الناتجة وتوليد SHA256
+      shell: pwsh
+      run: |
+        $mode = "${{ inputs.build_mode }}"
+        if (-not $mode) { $mode = "core" }
+
+        New-Item -ItemType Directory -Force -Path "release_out" | Out-Null
+
+        if ($mode -eq "core") {
+            $arcName = "AbdullahTool-Core-Update.7z"
+            7z a -t7z -mx=5 "release_out/$arcName" "./dist_core/*"
+        } elseif ($mode -eq "lab_pack") {
+            $arcName = "AbdullahTool-LabPack-Env.7z"
+            7z a -t7z -mx=5 "release_out/$arcName" "./dist_env/*"
+        } else {
+            New-Item -ItemType Directory -Force -Path "dist_full" | Out-Null
+            Copy-Item -Path "dist_core/*" -Destination "dist_full/" -Recurse -Force
+            Copy-Item -Path "dist_env/*"  -Destination "dist_full/" -Recurse -Force
+            $arcName = "AbdullahTool-Lab-Edition-Full.7z"
+            7z a -t7z -mx=5 "release_out/$arcName" "./dist_full/*"
+        }
+
+        if ($LASTEXITCODE -ne 0) { throw "7z compression failed!" }
+        7z t "release_out/$arcName"
+        if ($LASTEXITCODE -ne 0) { throw "Archive integrity check failed!" }
+
+        $hash = (Get-FileHash "release_out/$arcName" -Algorithm SHA256).Hash
+        Set-Content -Path "release_out/$arcName.sha256" -Value "$hash  $arcName" -Encoding ASCII
+        Write-Host "✔ Verified $arcName (SHA256: $hash)"
+
+    - name: 13. رفع الحزمة المضمونة بدون إعادة ضغط
       uses: actions/upload-artifact@v4
       with:
-        name: AbdullahTool-Lab-Edition-Full
-        path: ./dist/
+        name: AbdullahTool-${{ inputs.build_mode || 'core' }}
+        path: ./release_out/
+        compression-level: 0
