@@ -325,7 +325,7 @@ if (-not $svc) {
         QPushButton *browsePl = new QPushButton("📂 Preloader", w);
         browsePl->setProperty("class", "SecondaryBtn");
         connect(browsePl, &QPushButton::clicked, this, [this]() {
-            QString f = QFileDialog::getOpenFileName(this, "اختر ملف Preloader", LabRuntimeManager::instance().appDir() + "/Engines/mtkclient/mtkclient/Loader/Preloader");
+            QString f = QFileDialog::getOpenFileName(this, "اختر ملف Preloader", LabRuntimeManager::instance().envDir() + "/Engines/mtkclient/mtkclient/Loader/Preloader");
             if (!f.isEmpty()) mtkPreloaderInput->setText(f);
         });
 
@@ -334,7 +334,7 @@ if (-not $svc) {
         QPushButton *browseDa = new QPushButton("📂 DA", w);
         browseDa->setProperty("class", "SecondaryBtn");
         connect(browseDa, &QPushButton::clicked, this, [this]() {
-            QString f = QFileDialog::getOpenFileName(this, "اختر ملف Download Agent (DA)", LabRuntimeManager::instance().appDir() + "/Engines/mtkclient/mtkclient/Loader");
+            QString f = QFileDialog::getOpenFileName(this, "اختر ملف Download Agent (DA)", LabRuntimeManager::instance().envDir() + "/Engines/mtkclient/mtkclient/Loader");
             if (!f.isEmpty()) mtkDaInput->setText(f);
         });
 

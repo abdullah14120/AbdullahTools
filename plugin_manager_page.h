@@ -66,10 +66,8 @@ public:
         return inst;
     }
 
-    QString pluginsRootDir() const {
-        QString dir = LabRuntimeManager::instance().appDir() + "/Plugins";
-        QDir().mkpath(dir);
-        return dir;
+  QString pluginsRootDir() const {
+        return LabRuntimeManager::instance().pluginsDir();
     }
 
     // استخراج أي ملف .zip موضوع مباشرة في مجلد Plugins/ ونقله إلى Plugins/_archives/
@@ -1070,7 +1068,7 @@ print("=== Done ===")
         QString fileName = QFileInfo(dllFile).fileName();
         QStringList targets = {
             QFileInfo(rm.pythonExe()).absolutePath() + "/" + fileName,
-            rm.appDir() + "/Binaries/" + fileName
+            rm.envDir() + "/Binaries/" + fileName
         };
 
         int copied = 0;

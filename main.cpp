@@ -657,10 +657,17 @@ public:
         appendLog("تم تشغيل AbdullahTool Lab Edition v3.0 بنجاح. جميع الأنظمة جاهزة.", "SUCCESS");
         checkDeviceSilently();
 
-        ElaMessageBar::success(ElaMessageBarType::BottomRight,
-                               "AbdullahTool Lab Edition",
-                               "تم تهيئة الواجهة الاحترافية وكافة المحركات بنجاح.",
-                               2500);
+        if (LabRuntimeManager::instance().isEnvPackDetected()) {
+            ElaMessageBar::success(ElaMessageBarType::BottomRight,
+                                   "AbdullahTool Lab Edition",
+                                   "تم تهيئة الواجهة الاحترافية وكافة المحركات بنجاح.",
+                                   2500);
+        } else {
+            ElaMessageBar::warning(ElaMessageBarType::BottomRight,
+                                   "حزمة البيئات غير مربوطة",
+                                   "انتقل إلى (مركز البيئات) لاختيار مجلد AbdullahTool_Env أو استيراد حزمة LabPack.",
+                                   5500);
+        }
     }
 
     void setLicenseBadgeText(const QString &text) {
@@ -2129,15 +2136,15 @@ void setGlobalBusy(bool busy, const QString &hint = QString()) {
 
     // --- دالة تشغيل بث شاشة الهاتف والتحكم بها عبر الكمبيوتر (Scrcpy Engine) ---
     void launchWirelessScreenMirror() {
+        QString envRoot = LabRuntimeManager::instance().envDir();
         QString appDir = QCoreApplication::applicationDirPath();
-        QString scrcpyExe;
-
         QStringList possiblePaths = {
-        appDir + "/Binaries/scrcpy/scrcpy.exe",
-        appDir + "/scrcpy/scrcpy.exe",
-        appDir + "/platform-tools/scrcpy.exe",
-        appDir + "/scrcpy.exe"
-    };
+            envRoot + "/Binaries/scrcpy/scrcpy.exe",
+            appDir  + "/Binaries/scrcpy/scrcpy.exe",
+            appDir  + "/scrcpy/scrcpy.exe",
+            appDir  + "/platform-tools/scrcpy.exe",
+            appDir  + "/scrcpy.exe"
+        };
 
         for (const QString &p : possiblePaths) {
             if (QFile::exists(p)) {
