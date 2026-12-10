@@ -17,12 +17,793 @@
 #include <QDesktopServices>
 #include <QUrl>
 #include <QProcess>
+#include <QSettings>
+#include <QTimer>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QDateTime>
+#include <QSet>
+#include <atomic>
+#include <cstdint>
+#include <thread>
 #include <functional>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+// ============================================================================
+// محرك الفحص المسبق ومثبّت منفذ MTK BROM الذكي (Pre-Flight + Zero-Latency Hold)
+// ============================================================================
+class MtkBromGuardPanel : public QFrame {
+public:
+    using LogCallback = std::function<void(const QString&, const QString&)>;
+    using ExtraArgsProvider = std::function<QStringList()>;
+
+    struct PreflightReport {
+        bool ready = false;
+        bool mtkScriptOk = false;
+        bool libusbBackendOk = false;
+        bool usbdkServiceOk = false;
+        bool libusbFilterOk = false;
+        QStringList missingModules;
+        QString summary;
+    };
+
+    explicit MtkBromGuardPanel(LogCallback logger, QWidget *parent = nullptr)
+        : QFrame(parent), m_logger(std::move(logger)) {
+        setObjectName("StatCard");
+        buildUi();
+        startComRadar();
+        QTimer::singleShot(400, this, [this]() { runPreFlightCheckAsync(false); });
+    }
+
+    ~MtkBromGuardPanel() override {
+        stopHoldProcess();
+    }
+
+    // ربط خيارات Preloader / DA / --crash من تبويب MTK بمحرك الالتقاط
+    void setExtraArgsProvider(ExtraArgsProvider provider) {
+        m_extraArgsProvider = std::move(provider);
+    }
+
+    void triggerRecheck(bool verboseLog = false) {
+        runPreFlightCheckAsync(verboseLog);
+    }
+
+    // استدعاؤها قبل أي أمر سحب boot أو تفليش للتأكد من اكتمال البيئة (إرجاع false يوقف الأمر فوراً)
+    bool ensureEnvironmentReadySync() {
+        PreflightReport rep = runPreFlightCheckSync();
+        applyReportToUi(rep);
+        if (rep.ready) return true;
+
+        QString details = "تعذر بدء عملية BROM لوجود نواقص في البيئة:\n\n" + rep.summary +
+                          "\n\nهل تريد تشغيل (الإصلاح التلقائي للنواقص) الآن؟";
+        auto ans = QMessageBox::warning(this, "فحص الجاهزية المسبق (MTK BROM)",
+                                        details, QMessageBox::Yes | QMessageBox::No);
+        if (ans == QMessageBox::Yes) {
+            autoFixMissingDependencies();
+        }
+        return false;
+    }
+
+    void stopHoldProcess() {
+        m_cancelNativeCatch.store(true);
+        if (m_nativeThread.joinable()) {
+            m_nativeThread.join();
+        }
+        if (m_holdProc) {
+            if (m_holdProc->state() != QProcess::NotRunning) {
+                m_holdProc->kill();
+                m_holdProc->waitForFinished(1200);
+            }
+            m_holdProc->deleteLater();
+            m_holdProc = nullptr;
+        }
+        if (m_holdBtn) m_holdBtn->setEnabled(true);
+        if (m_nativeCatchBtn) m_nativeCatchBtn->setEnabled(true);
+        if (m_stopHoldBtn) m_stopHoldBtn->setEnabled(false);
+    }
+
+    bool isBromHeld() const { return m_bromHeld; }
+
+private:
+    LogCallback m_logger;
+    ExtraArgsProvider m_extraArgsProvider;
+    QLabel      *m_statusBanner = nullptr;
+    QLabel      *m_radarLabel   = nullptr;
+    QPushButton *m_checkBtn     = nullptr;
+    QPushButton *m_fixBtn       = nullptr;
+    QPushButton *m_holdBtn        = nullptr;
+    QPushButton *m_nativeCatchBtn = nullptr;
+    QPushButton *m_stopHoldBtn    = nullptr;
+
+    QProcess    *m_holdProc       = nullptr;
+    QProcess    *m_fixProc        = nullptr;
+    std::thread  m_nativeThread;
+    std::atomic<uint64_t> m_nativeSessionId{0};
+    std::atomic<bool> m_cancelNativeCatch{false};
+    QTimer      *m_comTimer     = nullptr;
+    QStringList  m_lastComPorts;
+    bool         m_bromHeld     = false;
+    PreflightReport m_lastReport;
+
+    void logMsg(const QString &msg, const QString &level = "INFO") {
+        if (m_logger) m_logger("[BROM-Guard] " + msg, level);
+    }
+
+    void buildUi() {
+        QVBoxLayout *root = new QVBoxLayout(this);
+        root->setContentsMargins(14, 10, 14, 10);
+        root->setSpacing(8);
+
+        QHBoxLayout *topRow = new QHBoxLayout();
+        QLabel *title = new QLabel("🛡️ حارس ومثبّت منفذ MediaTek BROM الذكي (Pre-Flight & Zero-Latency Hold)", this);
+        title->setStyleSheet("font-weight: bold; font-size: 13px; color: #A8C7FA;");
+
+        m_radarLabel = new QLabel("📡 رادار المنافذ: بانتظار توصيل جهاز...", this);
+        m_radarLabel->setStyleSheet("color: #9BA3B0; font-size: 11px; font-weight: bold;");
+
+        topRow->addWidget(title);
+        topRow->addStretch();
+        topRow->addWidget(m_radarLabel);
+        root->addLayout(topRow);
+
+        m_statusBanner = new QLabel("● جاري فحص مكتبات Python وتعريفات USB (UsbDk / libusb)...", this);
+        m_statusBanner->setWordWrap(true);
+        m_statusBanner->setStyleSheet(
+            "background-color: #131314; color: #FCD34D; border: 1px solid #333537; "
+            "border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: bold;");
+        root->addWidget(m_statusBanner);
+
+        QHBoxLayout *btnRow = new QHBoxLayout();
+        btnRow->setSpacing(8);
+
+        m_checkBtn = new QPushButton("🩺 فحص الجاهزية الآن", this);
+        m_checkBtn->setProperty("class", "SecondaryBtn");
+        connect(m_checkBtn, &QPushButton::clicked, this, [this]() { runPreFlightCheckAsync(true); });
+
+        m_fixBtn = new QPushButton("🔧 إصلاح النواقص تلقائياً", this);
+        m_fixBtn->setProperty("class", "SecondaryBtn");
+        connect(m_fixBtn, &QPushButton::clicked, this, [this]() { autoFixMissingDependencies(); });
+
+        m_nativeCatchBtn = new QPushButton("⚡ مصافحة C++ فورية (4 بايت + WDT Off)", this);
+        m_nativeCatchBtn->setProperty("class", "ActionBtn");
+        connect(m_nativeCatchBtn, &QPushButton::clicked, this, [this]() { startNativeCppBromCatcher(); });
+
+        m_holdBtn = new QPushButton("🔒 تثبيت وتجاوز الحماية (mtk payload)", this);
+        m_holdBtn->setProperty("class", "SecondaryBtn");
+        connect(m_holdBtn, &QPushButton::clicked, this, [this]() { startBromHoldCapture(); });
+
+        m_stopHoldBtn = new QPushButton("⏹ إيقاف", this);
+        m_stopHoldBtn->setProperty("class", "DangerBtn");
+        m_stopHoldBtn->setEnabled(false);
+        connect(m_stopHoldBtn, &QPushButton::clicked, this, [this]() { stopHoldProcess(); });
+
+        btnRow->addWidget(m_checkBtn);
+        btnRow->addWidget(m_fixBtn);
+        btnRow->addWidget(m_nativeCatchBtn, 1);
+        btnRow->addWidget(m_holdBtn);
+        btnRow->addWidget(m_stopHoldBtn);
+        root->addLayout(btnRow);
+    }
+
+    static QString pythonDiagnosticScript() {
+        return R"PY(
+import json, importlib, os, sys
+mods = ["usb.core", "usb.backend.libusb1", "Cryptodome", "colorama", "serial", "lz4"]
+missing = []
+for m in mods:
+    try:
+        importlib.import_module(m)
+    except Exception:
+        missing.append(m.split(".")[0])
+
+libusb_ok = False
+libusb_err = ""
+try:
+    import usb.backend.libusb1 as l1
+    py_dir = os.path.dirname(sys.executable)
+    dll_cand = os.path.join(py_dir, "libusb-1.0.dll")
+    backend = l1.get_backend(find_library=lambda x: dll_cand if os.path.exists(dll_cand) else None)
+    if backend is None:
+        backend = l1.get_backend()
+    libusb_ok = backend is not None
+except Exception as e:
+    libusb_err = str(e)
+
+print(json.dumps({
+    "missing": sorted(list(set(missing))),
+    "libusb_ok": libusb_ok,
+    "libusb_err": libusb_err,
+    "python": sys.executable
+}))
+)PY";
+    }
+
+    static bool checkWindowsServiceRunningOrInstalled(const QString &svcName) {
+        QProcess p;
+        p.start("sc", {"query", svcName});
+        p.waitForFinished(1800);
+        return p.exitCode() == 0;
+    }
+
+    PreflightReport parseDiagnosticOutput(const QString &stdoutText) const {
+        auto &rm = LabRuntimeManager::instance();
+        PreflightReport rep;
+        rep.mtkScriptOk    = !rm.mtkScript().isEmpty() && QFile::exists(rm.mtkScript());
+        rep.usbdkServiceOk = checkWindowsServiceRunningOrInstalled("UsbDk");
+        rep.libusbFilterOk = checkWindowsServiceRunningOrInstalled("libusb0");
+
+        QJsonObject obj;
+        for (const QString &line : stdoutText.split('\n', Qt::SkipEmptyParts)) {
+            QJsonDocument d = QJsonDocument::fromJson(line.trimmed().toUtf8());
+            if (d.isObject()) { obj = d.object(); break; }
+        }
+
+        if (obj.isEmpty()) {
+            rep.missingModules << "Python Runtime";
+            rep.libusbBackendOk = false;
+        } else {
+            for (const QJsonValue &v : obj.value("missing").toArray()) {
+                rep.missingModules << v.toString();
+            }
+            rep.libusbBackendOk = obj.value("libusb_ok").toBool(false);
+        }
+
+        QStringList issues;
+        if (!rep.mtkScriptOk) issues << "• محرك mtkclient (Engines/mtkclient/mtk.py) غير موجود.";
+        if (!rep.missingModules.isEmpty()) {
+            issues << "• مكتبات Python ناقصة: " + rep.missingModules.join(", ");
+        }
+        if (!rep.libusbBackendOk) {
+            issues << "• مكتبة libusb-1.0.dll غير محمّلة (سيفشل pyusb في رؤية الهاتف).";
+        }
+        if (!rep.usbdkServiceOk && !rep.libusbFilterOk) {
+            issues << "• لا يوجد تعريف UsbDk أو فلتر libusb-win32 مثبّت (مطلوب لمنع فصل BROM بعد ثانيتين).";
+        }
+
+        rep.ready = issues.isEmpty();
+        rep.summary = rep.ready
+            ? "✔ جميع مكتبات Python و libusb-1.0.dll وتعريف UsbDk جاهزة 100% لالتقاط منفذ BROM بدون فصل."
+            : issues.join("\n");
+        return rep;
+    }
+
+    PreflightReport runPreFlightCheckSync() {
+        auto &rm = LabRuntimeManager::instance();
+        rm.ensurePythonSiteReady();
+
+        QProcess p;
+        p.setProcessEnvironment(rm.buildEnhancedEnvironment());
+        p.start(rm.pythonExe(), {"-c", pythonDiagnosticScript()});
+        p.waitForFinished(5000);
+        return parseDiagnosticOutput(QString::fromUtf8(p.readAllStandardOutput()));
+    }
+
+    void runPreFlightCheckAsync(bool verboseLog) {
+        auto &rm = LabRuntimeManager::instance();
+        rm.ensurePythonSiteReady();
+
+        QProcess *p = new QProcess(this);
+        p->setProcessEnvironment(rm.buildEnhancedEnvironment());
+        connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                [this, p, verboseLog](int, QProcess::ExitStatus) {
+            QString out = QString::fromUtf8(p->readAllStandardOutput());
+            p->deleteLater();
+            PreflightReport rep = parseDiagnosticOutput(out);
+            applyReportToUi(rep);
+            if (verboseLog) {
+                logMsg(rep.summary, rep.ready ? "SUCCESS" : "WARN");
+            }
+        });
+        p->start(rm.pythonExe(), {"-c", pythonDiagnosticScript()});
+    }
+
+    void applyReportToUi(const PreflightReport &rep) {
+        m_lastReport = rep;
+        if (rep.ready) {
+            m_statusBanner->setText(rep.summary);
+            m_statusBanner->setStyleSheet(
+                "background-color: #0F5223; color: #6DD58C; border: 1px solid #1E7E34; "
+                "border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: bold;");
+            m_fixBtn->setText("✔ البيئة مكتملة");
+        } else {
+            m_statusBanner->setText("⚠ نواقص تمنع ثبات BROM:\n" + rep.summary);
+            m_statusBanner->setStyleSheet(
+                "background-color: #3C1F1F; color: #FCA5A5; border: 1px solid #7F1D1D; "
+                "border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: bold;");
+            m_fixBtn->setText("🔧 إصلاح النواقص تلقائياً");
+        }
+    }
+
+    void autoFixMissingDependencies() {
+        if (m_fixProc && m_fixProc->state() != QProcess::NotRunning) {
+            logMsg("عملية الإصلاح جارية بالفعل، يرجى الانتظار...", "WARN");
+            return;
+        }
+        auto &rm = LabRuntimeManager::instance();
+        rm.ensurePythonSiteReady();
+
+        if (m_lastReport.missingModules.isEmpty() && m_lastReport.libusbBackendOk &&
+            !m_lastReport.usbdkServiceOk && !m_lastReport.libusbFilterOk) {
+            launchUsbDkInstaller();
+            return;
+        }
+
+        m_statusBanner->setText("⏳ جاري تثبيت المكتبات الناقصة ومزامنة libusb-1.0.dll تلقائياً...");
+        logMsg("بدء الإصلاح التلقائي لمكتبات Python و libusb...", "INFO");
+
+        m_fixProc = new QProcess(this);
+        m_fixProc->setProcessEnvironment(rm.buildEnhancedEnvironment());
+        connect(m_fixProc, &QProcess::readyReadStandardOutput, this, [this]() {
+            if (!m_fixProc) return;
+            QString out = QString::fromUtf8(m_fixProc->readAllStandardOutput()).trimmed();
+            if (!out.isEmpty()) logMsg(out.left(260), "OUTPUT");
+        });
+        connect(m_fixProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                [this](int code, QProcess::ExitStatus) {
+            if (m_fixProc) { m_fixProc->deleteLater(); m_fixProc = nullptr; }
+
+            auto &rm = LabRuntimeManager::instance();
+            QString pyDir = QFileInfo(rm.pythonExe()).absolutePath();
+            QDirIterator it(pyDir + "/Lib/site-packages", {"libusb-1.0.dll"}, QDir::Files, QDirIterator::Subdirectories);
+            if (it.hasNext()) {
+                QString foundDll = it.next();
+                QString dstDll = pyDir + "/libusb-1.0.dll";
+                QFile::remove(dstDll);
+                if (QFile::copy(foundDll, dstDll)) {
+                    logMsg("✔ تم نسخ libusb-1.0.dll تلقائياً بجانب python.exe.", "SUCCESS");
+                }
+            }
+
+            logMsg(code == 0 ? "✔ اكتمل تثبيت المكتبات الأساسية." : "⚠ انتهى التثبيت برمز: " + QString::number(code),
+                   code == 0 ? "SUCCESS" : "WARN");
+            runPreFlightCheckAsync(true);
+
+            if (!checkWindowsServiceRunningOrInstalled("UsbDk") &&
+                !checkWindowsServiceRunningOrInstalled("libusb0")) {
+                launchUsbDkInstaller();
+            }
+        });
+
+        QStringList args = {
+            "-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", "--no-build-isolation",
+            "setuptools", "wheel", "colorama", "pyusb", "libusb-package",
+            "pycryptodome", "pycryptodomex", "pyserial", "lz4", "zstandard"
+        };
+        m_fixProc->start(rm.pythonExe(), args);
+    }
+
+    void launchUsbDkInstaller() {
+        auto &rm = LabRuntimeManager::instance();
+        QString msi = rm.usbdkMsiPath();
+        if (!msi.isEmpty() && QFile::exists(msi)) {
+            logMsg("تشغيل مثبّت تعريف UsbDk (أعد تشغيل الكمبيوتر بعد التثبيت لثبات BROM)...", "WARN");
+            QProcess::startDetached("msiexec", {"/i", QDir::toNativeSeparators(msi)});
+        } else {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(rm.envDir() + "/Runtime/drivers"));
+            QMessageBox::information(this, "تعريف UsbDk مطلوب",
+                "ضع ملف UsbDk_1.0.22_x64.msi داخل مجلد Runtime/drivers وثبّته لمنع فصل الهاتف بعد ثانيتين في وضع BROM.");
+        }
+    }
+
+    void startBromHoldCapture() {
+        if (!ensureEnvironmentReadySync()) return;
+
+        stopHoldProcess();
+        auto &rm = LabRuntimeManager::instance();
+        m_bromHeld = false;
+
+        m_statusBanner->setText("⏳ 1/2 جاري تسخين محرك Python و libusb... (لا توصّل الهاتف إلا عند ظهور الإشارة الخضراء)");
+        m_statusBanner->setStyleSheet(
+            "background-color: #3B2F0B; color: #FCD34D; border: 1px solid #854D0E; "
+            "border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: bold;");
+
+        m_holdBtn->setEnabled(false);
+        m_stopHoldBtn->setEnabled(true);
+
+        m_holdProc = new QProcess(this);
+        m_holdProc->setProcessEnvironment(rm.buildEnhancedEnvironment());
+        m_holdProc->setWorkingDirectory(QFileInfo(rm.mtkScript()).absolutePath());
+        m_holdProc->setProcessChannelMode(QProcess::MergedChannels);
+
+        connect(m_holdProc, &QProcess::readyReadStandardOutput, this, [this]() {
+            if (!m_holdProc) return;
+            QString chunk = QString::fromUtf8(m_holdProc->readAllStandardOutput());
+            for (const QString &rawLine : chunk.split('\n', Qt::SkipEmptyParts)) {
+                QString line = rawLine.trimmed();
+                if (line.isEmpty()) continue;
+                logMsg(line, "OUTPUT");
+
+                if (line.contains("Waiting for device", Qt::CaseInsensitive) ||
+                    line.contains("Port - Hint", Qt::CaseInsensitive) ||
+                    line.contains("Preloader - Status: Waiting", Qt::CaseInsensitive)) {
+                    m_statusBanner->setText(
+                        "🟢 2/2 المحرك مستعد ويلتقط المنفذ الآن! أطفئ الهاتف تماماً ثم اضغط (رفع+خفض الصوت) ووصّل كابل USB.");
+                    m_statusBanner->setStyleSheet(
+                        "background-color: #0F5223; color: #6DD58C; border: 1px solid #22C55E; "
+                        "border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: bold;");
+                }
+
+                if (line.contains("Successfully sent payload", Qt::CaseInsensitive) ||
+                    line.contains("Protection disabled", Qt::CaseInsensitive) ||
+                    line.contains("Device detected", Qt::CaseInsensitive) ||
+                    line.contains("Handshake", Qt::CaseInsensitive)) {
+                    m_bromHeld = true;
+                    m_statusBanner->setText(
+                        "🔒 تم التقاط الهاتف وتثبيت وضع BROM بنجاح (مؤقّت الفصل معطّل)! يمكنك الآن سحب boot أو التفليش بأمان دون فصل.");
+                    m_statusBanner->setStyleSheet(
+                        "background-color: #0C4A6E; color: #7DD3FC; border: 1px solid #38BDF8; "
+                        "border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: bold;");
+                }
+            }
+        });
+
+        connect(m_holdProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                [this](int code, QProcess::ExitStatus) {
+            if (m_holdProc) { m_holdProc->deleteLater(); m_holdProc = nullptr; }
+            m_holdBtn->setEnabled(true);
+            m_stopHoldBtn->setEnabled(false);
+
+            if (code == 0 || m_bromHeld) {
+                m_bromHeld = true;
+                logMsg("✔ اكتمل تثبيت منفذ BROM وتعطيل الحماية — الهاتف الآن ثابت ولن يفصل حتى تنهي مهامك.", "SUCCESS");
+            } else {
+                logMsg("انتهى التقاط BROM برمز: " + QString::number(code) + " — تأكد من تثبيت UsbDk وإطفاء الهاتف قبل التوصيل.", "WARN");
+            }
+        });
+
+        QStringList args = {"-u", rm.mtkScript()};
+        if (m_extraArgsProvider) {
+            args.append(m_extraArgsProvider());
+        }
+        args << "payload";
+
+        logMsg("تشغيل محرك التقاط وتثبيت BROM: mtk.py " + args.mid(2).join(" "), "INFO");
+        m_holdProc->start(rm.pythonExe(), args);
+    }
+
+    void startComRadar() {
+        m_comTimer = new QTimer(this);
+        connect(m_comTimer, &QTimer::timeout, this, [this]() {
+            QSettings reg("HKEY_LOCAL_MACHINE\\HARDWARE\\DEVICEMAP\\SERIALCOMM", QSettings::NativeFormat);
+            QStringList currentPorts;
+            for (const QString &key : reg.childKeys()) {
+                QString port = reg.value(key).toString();
+                if (!port.isEmpty()) currentPorts << port;
+            }
+            currentPorts.sort();
+            if (currentPorts != m_lastComPorts) {
+                QStringList added;
+                for (const QString &p : currentPorts) {
+                    if (!m_lastComPorts.contains(p)) added << p;
+                }
+                m_lastComPorts = currentPorts;
+                if (currentPorts.isEmpty()) {
+                    m_radarLabel->setText("📡 رادار المنافذ: لا توجد منافذ COM نشطة");
+                    m_radarLabel->setStyleSheet("color: #9BA3B0; font-size: 11px; font-weight: bold;");
+                } else {
+                    m_radarLabel->setText("📡 منافذ نشطة: " + currentPorts.join(" | "));
+                    m_radarLabel->setStyleSheet("color: #6DD58C; font-size: 11px; font-weight: bold;");
+                    if (!added.isEmpty()) {
+                        logMsg("📡 رصد الرادار اتصال منفذ جديد: " + added.join(", "), "SUCCESS");
+                    }
+                }
+            }
+        });
+        m_comTimer->start(800);
+    }
+    
+    // =========================================================================
+    // محرك المصافحة الأصلية بـ C++ عبر Win32 Serial (4 بايت + HW_CODE + WDT Off)
+    // =========================================================================
+    static QString chipNameFromHwCode(uint16_t code) {
+        switch (code) {
+            case 0x0321: return "MT6735";
+            case 0x0335: return "MT6737M";
+            case 0x0699: return "MT6739";
+            case 0x0766: return "MT6765 (Helio P35/G35)";
+            case 0x0707: return "MT6768 (Helio G80/G85)";
+            case 0x0813: return "MT6761 (Helio A22)";
+            case 0x0788: return "MT6771 (Helio P60/P70)";
+            case 0x0725: return "MT6779 (Helio P90)";
+            case 0x0950: return "MT6785 (Helio G90T/G95)";
+            case 0x1208: return "MT6789 (Helio G99)";
+            case 0x0816: return "MT6833 (Dimensity 700/810)";
+            case 0x0989: return "MT6853 (Dimensity 720/800U)";
+            case 0x0886: return "MT6873 (Dimensity 800/820)";
+            case 0x0959: return "MT6885/89 (Dimensity 1000)";
+            case 0x1129: return "MT6893 (Dimensity 1200)";
+            case 0x6580: return "MT6580";
+            default:
+                return QString("MTK SoC (0x%1)").arg(code, 4, 16, QChar('0')).toUpper();
+        }
+    }
+
+#ifdef Q_OS_WIN
+    static QStringList enumerateSerialPortsWin32() {
+        QStringList ports;
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DEVICEMAP\\SERIALCOMM", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            wchar_t valueName[256];
+            wchar_t data[256];
+            DWORD idx = 0;
+            while (true) {
+                DWORD nameLen = 256;
+                DWORD dataBytes = sizeof(data) - sizeof(wchar_t);
+                DWORD type = 0;
+                LONG st = RegEnumValueW(hKey, idx++, valueName, &nameLen, nullptr, &type,
+                                        reinterpret_cast<LPBYTE>(data), &dataBytes);
+                if (st != ERROR_SUCCESS) break;
+                if (type == REG_SZ) {
+                    data[dataBytes / sizeof(wchar_t)] = L'\0';
+                    QString p = QString::fromWCharArray(data).trimmed();
+                    if (!p.isEmpty()) ports << p;
+                }
+            }
+            RegCloseKey(hKey);
+        }
+        return ports;
+    }
+
+    static bool writeExact(HANDLE h, const uint8_t *buf, DWORD len) {
+        DWORD total = 0;
+        while (total < len) {
+            DWORD written = 0;
+            if (!WriteFile(h, buf + total, len - total, &written, nullptr) || written == 0) {
+                return false;
+            }
+            total += written;
+        }
+        return true;
+    }
+
+    static bool readExact(HANDLE h, uint8_t *buf, DWORD len) {
+        DWORD total = 0;
+        while (total < len) {
+            DWORD got = 0;
+            if (!ReadFile(h, buf + total, len - total, &got, nullptr) || got == 0) {
+                return false;
+            }
+            total += got;
+        }
+        return true;
+    }
+
+    static void putBe32(uint8_t *dst, uint32_t v) {
+        dst[0] = static_cast<uint8_t>((v >> 24) & 0xFF);
+        dst[1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+        dst[2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+        dst[3] = static_cast<uint8_t>(v & 0xFF);
+    }
+
+    // المصافحة القياسية ذات الـ 4 بايتات (0xA0->0x5F, 0x0A->0xF5, 0x50->0xAF, 0x05->0xFA)
+    static bool performBromHandshake4Bytes(HANDLE h, const std::atomic<bool> &cancelFlag) {
+        const uint8_t txSeq[4] = {0xA0, 0x0A, 0x50, 0x05};
+        const uint8_t rxSeq[4] = {0x5F, 0xF5, 0xAF, 0xFA};
+
+        bool synced = false;
+        for (int attempt = 0; attempt < 80 && !cancelFlag.load(); ++attempt) {
+            uint8_t rx = 0;
+            if (!writeExact(h, &txSeq[0], 1)) return false;
+            if (readExact(h, &rx, 1) && rx == rxSeq[0]) {
+                synced = true;
+                break;
+            }
+            Sleep(6);
+        }
+        if (!synced) return false;
+
+        for (int i = 1; i < 4; ++i) {
+            uint8_t rx = 0;
+            if (!writeExact(h, &txSeq[i], 1)) return false;
+            if (!readExact(h, &rx, 1) || rx != rxSeq[i]) return false;
+        }
+        return true;
+    }
+
+    static bool bromGetHwCode(HANDLE h, uint16_t &hwCodeOut) {
+        uint8_t cmd = 0xFD, echo = 0;
+        if (!writeExact(h, &cmd, 1) || !readExact(h, &echo, 1) || echo != cmd) return false;
+        uint8_t buf[4] = {0};
+        if (!readExact(h, buf, 4)) return false;
+        hwCodeOut = static_cast<uint16_t>((buf[0] << 8) | buf[1]);
+        return true;
+    }
+
+    static bool bromGetTargetConfig(HANDLE h, uint32_t &cfgOut) {
+        uint8_t cmd = 0xD8, echo = 0;
+        if (!writeExact(h, &cmd, 1) || !readExact(h, &echo, 1) || echo != cmd) return false;
+        uint8_t buf[6] = {0};
+        if (!readExact(h, buf, 6)) return false;
+        cfgOut = (static_cast<uint32_t>(buf[0]) << 24) |
+                 (static_cast<uint32_t>(buf[1]) << 16) |
+                 (static_cast<uint32_t>(buf[2]) << 8)  |
+                  static_cast<uint32_t>(buf[3]);
+        return true;
+    }
+
+    // تعطيل مؤقّت Watchdog Timer عبر CMD_WRITE32 (0xD4) لمنع فصل المنفذ بعد ثانيتين
+    static bool bromDisableWatchdog(HANDLE h, uint16_t hwCode, uint16_t &statusOut) {
+        uint32_t wdtAddr = (hwCode == 0x6572 || hwCode == 0x6582 || hwCode == 0x6592)
+                               ? 0x10000000u : 0x10007000u;
+        uint8_t cmd = 0xD4, echo = 0;
+        if (!writeExact(h, &cmd, 1) || !readExact(h, &echo, 1) || echo != cmd) return false;
+
+        uint8_t addrBe[4], cntBe[4], valBe[4], echo4[4], st[2];
+        putBe32(addrBe, wdtAddr);
+        putBe32(cntBe, 1u);
+        putBe32(valBe, 0x22000000u); // مفتاح تعطيل WDT_MODE القياسي في معالجات MTK
+
+        if (!writeExact(h, addrBe, 4) || !readExact(h, echo4, 4)) return false;
+        if (!writeExact(h, cntBe, 4)  || !readExact(h, echo4, 4)) return false;
+        if (!readExact(h, st, 2)) return false;
+        statusOut = static_cast<uint16_t>((st[0] << 8) | st[1]);
+        if (statusOut > 0x0001) return false;
+
+        if (!writeExact(h, valBe, 4) || !readExact(h, echo4, 4)) return false;
+        if (!readExact(h, st, 2)) return false;
+        statusOut = static_cast<uint16_t>((st[0] << 8) | st[1]);
+        return (statusOut <= 0x0001);
+    }
+#endif
+
+    void startNativeCppBromCatcher() {
+#ifndef Q_OS_WIN
+        logMsg("محرك Win32 Serial متاح على نظام Windows فقط.", "WARN");
+        return;
+#else
+        stopHoldProcess();
+        m_bromHeld = false;
+        m_cancelNativeCatch.store(false);
+        const uint64_t sid = ++m_nativeSessionId;
+        
+        m_nativeCatchBtn->setEnabled(false);
+        m_holdBtn->setEnabled(false);
+        m_stopHoldBtn->setEnabled(true);
+
+        m_statusBanner->setText(
+            "🟢 رادار المصافحة الأصلية (C++ / 4-Byte) نشط الآن بزمن استجابة أقل من 20ms! "
+            "أطفئ الهاتف واضغط زري الصوت ووصّل كابل USB فوراً.");
+        m_statusBanner->setStyleSheet(
+            "background-color: #0F5223; color: #6DD58C; border: 1px solid #22C55E; "
+            "border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: bold;");
+        logMsg("⚡ تشغيل رادار المصافحة الأصلية C++ (0xA0 0x0A 0x50 0x05) عبر Win32 Serial...", "INFO");
+
+        // أخذ لقطة للمنافذ الحالية حتى نلتقط أي منفذ COM يظهر جديداً فور توصيل الهاتف
+        QStringList baselineList = enumerateSerialPortsWin32();
+        QSet<QString> baseline(baselineList.begin(), baselineList.end());
+
+        m_nativeThread = std::thread([this, baseline]() {
+            QString caughtPort;
+            HANDLE hPort = INVALID_HANDLE_VALUE;
+
+            // 1. مراقبة فائقة السرعة (كل 15ms) لرصد منفذ COM جديد فور ظهوره
+            while (!m_cancelNativeCatch.load()) {
+                QStringList current = enumerateSerialPortsWin32();
+                for (const QString &p : current) {
+                    if (!baseline.contains(p)) {
+                        std::wstring devPath = L"\\\\.\\" + p.toStdWString();
+                        HANDLE h = CreateFileW(devPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                               0, nullptr, OPEN_EXISTING, 0, nullptr);
+                        if (h != INVALID_HANDLE_VALUE) {
+                            caughtPort = p;
+                            hPort = h;
+                            break;
+                        }
+                    }
+                }
+                if (hPort != INVALID_HANDLE_VALUE) break;
+                Sleep(15);
+            }
+
+            if (hPort == INVALID_HANDLE_VALUE) {
+                QMetaObject::invokeMethod(this, [this]() {
+                    if (m_nativeThread.joinable()) m_nativeThread.join();
+                    m_nativeCatchBtn->setEnabled(true);
+                    m_holdBtn->setEnabled(true);
+                    m_stopHoldBtn->setEnabled(false);
+                    logMsg("⏹ تم إيقاف رادار المصافحة الأصلية.", "WARN");
+                }, Qt::QueuedConnection);
+                return;
+            }
+
+            // 2. ضبط إعدادات المنفذ التسلسلي ومهلة القراءة السريعة
+            DCB dcb{};
+            dcb.DCBlength = sizeof(dcb);
+            if (GetCommState(hPort, &dcb)) {
+                dcb.BaudRate = CBR_115200;
+                dcb.ByteSize = 8;
+                dcb.Parity   = NOPARITY;
+                dcb.StopBits = ONESTOPBIT;
+                dcb.fBinary  = TRUE;
+                dcb.fDtrControl = DTR_CONTROL_ENABLE;
+                dcb.fRtsControl = RTS_CONTROL_ENABLE;
+                SetCommState(hPort, &dcb);
+            }
+            COMMTIMEOUTS to{};
+            to.ReadIntervalTimeout         = 10;
+            to.ReadTotalTimeoutConstant    = 60;
+            to.ReadTotalTimeoutMultiplier  = 0;
+            to.WriteTotalTimeoutConstant   = 60;
+            SetCommTimeouts(hPort, &to);
+            PurgeComm(hPort, PURGE_RXCLEAR | PURGE_TXCLEAR);
+
+            // 3. تنفيذ مصافحة الـ 4 بايتات
+            bool hsOk = performBromHandshake4Bytes(hPort, m_cancelNativeCatch);
+            uint16_t hwCode = 0;
+            uint32_t targetCfg = 0;
+            uint16_t wdtStatus = 0xFFFF;
+            bool hwOk = false, cfgOk = false, wdtOk = false;
+
+            if (hsOk) {
+                hwOk  = bromGetHwCode(hPort, hwCode);
+                cfgOk = bromGetTargetConfig(hPort, targetCfg);
+                wdtOk = bromDisableWatchdog(hPort, hwCode, wdtStatus);
+            }
+
+            CloseHandle(hPort);
+
+            // 4. تحديث الواجهة والسجل بالنتائج التفصيلية
+            QMetaObject::invokeMethod(this, [this, caughtPort, hsOk, hwOk, hwCode, cfgOk, targetCfg, wdtOk, wdtStatus]() {
+                if (m_nativeThread.joinable()) m_nativeThread.join();
+                m_nativeCatchBtn->setEnabled(true);
+                m_holdBtn->setEnabled(true);
+                m_stopHoldBtn->setEnabled(false);
+
+                if (!hsOk) {
+                    m_statusBanner->setText(
+                        QString("⚠ تم رصد %1 لكن فشلت مصافحة 4 بايت — قد يكون الهاتف دخل وضع Preloader مقفل أو أن تعريفاً آخر حجز المنفذ.")
+                            .arg(caughtPort));
+                    m_statusBanner->setStyleSheet(
+                        "background-color: #3C1F1F; color: #FCA5A5; border: 1px solid #7F1D1D; "
+                        "border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: bold;");
+                    logMsg("✖ فشلت مصافحة 0xA0/0x0A/0x50/0x05 على " + caughtPort, "ERROR");
+                    return;
+                }
+
+                m_bromHeld = wdtOk;
+                QString chipStr = hwOk ? chipNameFromHwCode(hwCode) : "غير معروف";
+                QString secStr;
+                if (cfgOk) {
+                    secStr = QString("SBC:%1 | SLA:%2 | DAA:%3")
+                                 .arg((targetCfg & 0x01) ? "ON" : "OFF")
+                                 .arg((targetCfg & 0x02) ? "ON" : "OFF")
+                                 .arg((targetCfg & 0x04) ? "ON" : "OFF");
+                }
+                QString wdtStr = wdtOk
+                    ? "تم تعطيل مؤقت الفصل (WDT Off) — المنفذ ثابت الآن"
+                    : QString("لم يُعطَّل WDT مباشرة (رمز 0x%1 — يحتاج تجاوز Auth عبر mtk payload)")
+                          .arg(wdtStatus, 4, 16, QChar('0')).toUpper();
+
+                QString summary = QString("🔒 نجحت مصافحة 4 بايت على %1 | المعالج: %2 | %3 | %4")
+                                      .arg(caughtPort, chipStr, secStr, wdtStr);
+                m_statusBanner->setText(summary);
+                m_statusBanner->setStyleSheet(
+                    "background-color: #0C4A6E; color: #7DD3FC; border: 1px solid #38BDF8; "
+                    "border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: bold;");
+                logMsg("✔ " + summary, "SUCCESS");
+            }, Qt::QueuedConnection);
+        });
+#endif
+    }
+};
+
+// ============================================================================
+// صفحة مختبر المعالجات والسوفتوير المتقدم (MediaTek + Qualcomm EDL + ROMs)
+// ============================================================================
 class MtkEdlLabPage : public QWidget {
 public:
     using LogCallback = std::function<void(const QString&, const QString&)>;
@@ -42,6 +823,7 @@ private:
     QProcess *m_activeProc = nullptr;
     QLabel *m_statusBanner = nullptr;
     QPushButton *m_stopBtn = nullptr;
+    MtkBromGuardPanel *m_bromGuard = nullptr;
 
     // عناصر MediaTek + ثبات وضع البروم
     QLineEdit *mtkCustomCmdInput = nullptr;
@@ -70,11 +852,13 @@ private:
         if (m_logger) m_logger("[Chipset-Lab] " + msg, level);
     }
 
-    void setStatus(const QString &text, bool busy = false, bool isError = false) {
+    void setStatus(const QString &text, bool busy = false, bool isError = false, bool isReadySignal = false) {
         m_statusBanner->setText(text);
         m_stopBtn->setEnabled(busy);
         if (isError) {
             m_statusBanner->setStyleSheet("background-color: #3C1919; color: #F2B8B5; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
+        } else if (isReadySignal) {
+            m_statusBanner->setStyleSheet("background-color: #0F5223; color: #6DD58C; border: 1px solid #22C55E; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
         } else if (busy) {
             m_statusBanner->setStyleSheet("background-color: #3C2F19; color: #FCD34D; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
         } else {
@@ -83,6 +867,7 @@ private:
     }
 
     void stopActiveEngine() {
+        if (m_bromGuard) m_bromGuard->stopHoldProcess();
         if (m_activeProc && m_activeProc->state() != QProcess::NotRunning) {
             m_activeProc->kill();
             m_activeProc->waitForFinished(1500);
@@ -92,7 +877,8 @@ private:
 
     void launchAsyncProcess(const QString &program, const QStringList &args,
                             const QString &workDir, const QString &taskTitle,
-                            const QString &waitingHint = QString()) {
+                            const QString &waitingHint = QString(),
+                            bool recheckBromGuardOnFinish = false) {
         if (m_activeProc && m_activeProc->state() != QProcess::NotRunning) {
             QMessageBox::information(this, "عملية قيد التنفيذ", "يوجد محرك يعمل حالياً في مختبر المعالجات. أوقفه أولاً أو انتظر انتهاءه.");
             return;
@@ -108,24 +894,34 @@ private:
         setStatus(waitingHint.isEmpty() ? ("⏳ جاري التنفيذ: " + taskTitle) : waitingHint, true, false);
         logMsg("تشغيل: " + program + " " + args.join(" "), "INFO");
 
-        connect(m_activeProc, &QProcess::readyReadStandardOutput, this, [this]() {
+        auto handleLiveLine = [this, taskTitle](const QString &cleanLine, const QString &lvl) {
+            logMsg(cleanLine, lvl);
+            if (cleanLine.contains("Waiting for device", Qt::CaseInsensitive) ||
+                cleanLine.contains("Port - Hint", Qt::CaseInsensitive) ||
+                cleanLine.contains("Preloader - Status: Waiting", Qt::CaseInsensitive)) {
+                setStatus("🟢 المحرك جاهز ويلتقط المنفذ الآن (" + taskTitle + ") — أطفئ الهاتف واضغط زري الصوت ووصّل USB فوراً!",
+                          true, false, true);
+            }
+        };
+
+        connect(m_activeProc, &QProcess::readyReadStandardOutput, this, [this, handleLiveLine]() {
             if (!m_activeProc) return;
             QString out = QString::fromUtf8(m_activeProc->readAllStandardOutput()).trimmed();
             for (const QString &l : out.split('\n', Qt::SkipEmptyParts)) {
-                logMsg(l.trimmed(), "OUTPUT");
+                handleLiveLine(l.trimmed(), "OUTPUT");
             }
         });
 
-        connect(m_activeProc, &QProcess::readyReadStandardError, this, [this]() {
+        connect(m_activeProc, &QProcess::readyReadStandardError, this, [this, handleLiveLine]() {
             if (!m_activeProc) return;
             QString err = QString::fromUtf8(m_activeProc->readAllStandardError()).trimmed();
             for (const QString &l : err.split('\n', Qt::SkipEmptyParts)) {
-                logMsg(l.trimmed(), "WARN");
+                handleLiveLine(l.trimmed(), "WARN");
             }
         });
 
         connect(m_activeProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-                [this, taskTitle](int code, QProcess::ExitStatus) {
+                [this, taskTitle, recheckBromGuardOnFinish](int code, QProcess::ExitStatus) {
             if (code == 0) {
                 setStatus("✔ اكتملت العملية بنجاح: " + taskTitle, false, false);
                 logMsg("✔ اكتمل: " + taskTitle, "SUCCESS");
@@ -136,6 +932,9 @@ private:
             if (m_activeProc) {
                 m_activeProc->deleteLater();
                 m_activeProc = nullptr;
+            }
+            if (recheckBromGuardOnFinish && m_bromGuard) {
+                m_bromGuard->triggerRecheck(true);
             }
         });
 
@@ -166,7 +965,7 @@ private:
         hdr->addWidget(m_stopBtn);
         layout->addLayout(hdr);
 
-        m_statusBanner = new QLabel("● جاهز: اضغط على العملية المطلوبة أولاً، ثم أوصل الهاتف وهو مطفأ مع الضغط على زري الصوت لمنع فصل وضع البروم.", card);
+        m_statusBanner = new QLabel("● جاهز: اضغط على العملية المطلوبة أولاً وانتظر الإشارة الخضراء، ثم وصّل الهاتف وهو مطفأ مع الضغط على زري الصوت.", card);
         m_statusBanner->setStyleSheet("background-color: #131314; color: #6DD58C; border: 1px solid #282A2C; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
         layout->addWidget(m_statusBanner);
 
@@ -202,22 +1001,37 @@ private:
     }
 
     // =========================================================================
-    // 1. تبويب MediaTek (mtkclient + حلول ثبات وضع البروم)
+    // 1. تبويب MediaTek (حارس BROM الذكي + mtkclient)
     // =========================================================================
+    QStringList buildMtkExtraFlags() const {
+        QStringList flags;
+        if (mtkPreloaderInput) {
+            QString pl = mtkPreloaderInput->text().trimmed();
+            if (!pl.isEmpty() && QFile::exists(pl)) flags << "--preloader" << pl;
+        }
+        if (mtkDaInput) {
+            QString da = mtkDaInput->text().trimmed();
+            if (!da.isEmpty() && QFile::exists(da)) flags << "--loader" << da;
+        }
+        if (chkMtkCrashPl && chkMtkCrashPl->isChecked()) flags << "--crash";
+        return flags;
+    }
+
     QStringList buildMtkBaseArgs(const QStringList &opArgs) const {
         auto &rm = LabRuntimeManager::instance();
         QStringList args;
         args << "-u" << rm.mtkScript(); // -u يمنع تأخير المخرجات الحية في السجل
-        QString pl = mtkPreloaderInput->text().trimmed();
-        QString da = mtkDaInput->text().trimmed();
-        if (!pl.isEmpty() && QFile::exists(pl)) args << "--preloader" << pl;
-        if (!da.isEmpty() && QFile::exists(da)) args << "--loader" << da;
-        if (chkMtkCrashPl && chkMtkCrashPl->isChecked()) args << "--crash";
+        args.append(buildMtkExtraFlags());
         args.append(opArgs);
         return args;
     }
 
     void runMtkOp(const QStringList &opArgs, const QString &title, bool askConfirm = false) {
+        if (m_bromGuard) {
+            m_bromGuard->stopHoldProcess();
+            if (!m_bromGuard->ensureEnvironmentReadySync()) return;
+        }
+
         auto &rm = LabRuntimeManager::instance();
         if (rm.mtkScript().isEmpty()) {
             QMessageBox::warning(this, "محرك مفقود", "لم يتم العثور على Engines/mtkclient/mtk.py!");
@@ -229,7 +1043,7 @@ private:
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (ans != QMessageBox::Yes) return;
         }
-        QString waitMsg = "⏳ بانتظار الهاتف في وضع BROM الآن (" + title + ") — أطفئ الهاتف واضغط زري الصوت معاً ثم وصّل الكابل فوراً!";
+        QString waitMsg = "⏳ جاري تسخين محرك Python (" + title + ") — لا توصّل الهاتف إلا عند تحول الشريط للأخضر (أو وصّله إذا كان مثبتاً مسبقاً في BROM)...";
         launchAsyncProcess(rm.pythonExe(), buildMtkBaseArgs(opArgs),
                            QFileInfo(rm.mtkScript()).absolutePath(), title, waitMsg);
     }
@@ -246,9 +1060,10 @@ private:
 $py = '%1'
 $pyDir = '%2'
 $req = '%3'
-& $py -m pip install --no-warn-script-location --upgrade colorama pyusb libusb-package pycryptodome pycryptodomex pyserial protobuf bsdiff4 lz4 zstandard fusepy mock requests
+& $py -m pip install --no-warn-script-location --prefer-binary --no-build-isolation --upgrade setuptools wheel colorama pyusb libusb-package pycryptodome pycryptodomex pyserial protobuf lz4 zstandard mock requests
+& $py -m pip install --no-warn-script-location --no-build-isolation fusepy 2>$null
 if (Test-Path $req) {
-    & $py -m pip install --no-warn-script-location -r $req
+    & $py -m pip install --no-warn-script-location --prefer-binary --no-build-isolation -r $req 2>$null
 }
 $dll = Get-ChildItem -Path (Join-Path $pyDir 'Lib\site-packages') -Recurse -Filter 'libusb-1.0.dll' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($dll) {
@@ -260,7 +1075,7 @@ if ($dll) {
           QDir::toNativeSeparators(reqFile).replace("'", "''"));
 
         launchAsyncProcess("powershell", {"-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript},
-                           pyDir, "مزامنة جميع مكتبات Python و libusb لـ MTKClient");
+                           pyDir, "مزامنة جميع مكتبات Python و libusb لـ MTKClient", QString(), true);
     }
 
     // إصلاح فصل الهاتف في وضع البروم على ويندوز (طاقة USB + سجل VID_0E8D + فحص/تثبيت UsbDk)
@@ -310,13 +1125,18 @@ if (-not $svc) {
 
         launchAsyncProcess("powershell", {"-NoProfile", "-Command", elevateCmd},
                            QDir::tempPath(),
-                           "تطبيق إصلاح فصل البروم (USB Power + UsbDk)");
+                           "تطبيق إصلاح فصل البروم (USB Power + UsbDk)", QString(), true);
     }
 
     QWidget* createMtkTab() {
         QWidget *w = new QWidget(this);
         QVBoxLayout *lay = new QVBoxLayout(w);
         lay->setSpacing(9);
+
+        // لوحة الفحص المسبق ومثبّت منفذ BROM الذكي + رادار المنافذ
+        m_bromGuard = new MtkBromGuardPanel(m_logger, w);
+        m_bromGuard->setExtraArgsProvider([this]() { return buildMtkExtraFlags(); });
+        lay->addWidget(m_bromGuard);
 
         // ملفات Preloader و DA اختيارية
         QHBoxLayout *optRow = new QHBoxLayout();
@@ -344,16 +1164,10 @@ if (-not $svc) {
         optRow->addWidget(browseDa);
         lay->addLayout(optRow);
 
-        // صف أدوات منع فصل البروم ومزامنة المكتبات
+        // صف أدوات منع فصل البروم على ويندوز ومزامنة المكتبات
         QHBoxLayout *bromFixRow = new QHBoxLayout();
         chkMtkCrashPl = new QCheckBox("⚡ إجبار التحويل من Preloader إلى BROM (--crash)", w);
         chkMtkCrashPl->setStyleSheet("color: #FCD34D; font-weight: bold; font-size: 12px;");
-
-        QPushButton *btnHoldBrom = new QPushButton("🔒 تثبيت البروم ومنع الفصل (payload / WDT Off)", w);
-        btnHoldBrom->setProperty("class", "ActionBtn");
-        connect(btnHoldBrom, &QPushButton::clicked, this, [this]() {
-            runMtkOp({"payload"}, "تثبيت وضع البروم وتعطيل الحماية ومؤقت الفصل (Watchdog)");
-        });
 
         QPushButton *btnFixBromWin = new QPushButton("🛠️ إصلاح فصل البروم (USB Power + UsbDk)", w);
         btnFixBromWin->setProperty("class", "SecondaryBtn");
@@ -365,7 +1179,6 @@ if (-not $svc) {
 
         bromFixRow->addWidget(chkMtkCrashPl);
         bromFixRow->addStretch();
-        bromFixRow->addWidget(btnHoldBrom);
         bromFixRow->addWidget(btnFixBromWin);
         bromFixRow->addWidget(btnSyncPy);
         lay->addLayout(bromFixRow);
@@ -448,6 +1261,7 @@ if (-not $svc) {
         QPushButton *btnGui = new QPushButton("🖥️ واجهة mtk_gui الكاملة", w);
         btnGui->setProperty("class", "SecondaryBtn");
         connect(btnGui, &QPushButton::clicked, this, [this]() {
+            if (m_bromGuard && !m_bromGuard->ensureEnvironmentReadySync()) return;
             auto &rm = LabRuntimeManager::instance();
             rm.ensurePythonSiteReady();
             if (rm.mtkGuiScript().isEmpty()) {
