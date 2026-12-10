@@ -5,6 +5,7 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QTableWidgetItem>
@@ -17,6 +18,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QCoreApplication>
+#include <QSettings>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
@@ -55,9 +57,86 @@ public:
         return QCoreApplication::applicationDirPath();
     }
 
+    // المسار المخصص المحفوظ من قبل المستخدم (إن وُجد)
+    QString customEnvDirSetting() const {
+        QSettings s("AbdullahToolCorp", "AbdullahToolPro");
+        return s.value("LabEnvRootDir").toString().trimmed();
+    }
+
+    // تحديد مجلد البيئات الفعّال وفق الأولوية الهجينة الذكية
+    QString envDir() const {
+        // 1. المسار المخصص المحفوظ في الإعدادات
+        QString custom = customEnvDirSetting();
+        if (!custom.isEmpty() && QDir(custom).exists()) {
+            return QDir::cleanPath(custom);
+        }
+
+        // 2. الوضع المحمول (إذا كانت البيئات موضوعة بجانب AbdullahTool.exe)
+        QString local = appDir();
+        if (QDir(local + "/Runtime/python").exists() ||
+            QDir(local + "/Engines/mtkclient").exists() ||
+            QFile::exists(local + "/Binaries/platform-tools/adb.exe")) {
+            return local;
+        }
+
+        // 3. المسارات الثابتة الافتراضية على الكمبيوتر
+        for (const QString &defPath : {"C:/AbdullahTool_Env", "D:/AbdullahTool_Env"}) {
+            if (QDir(defPath).exists()) return defPath;
+        }
+
+        // 4. احتياطي: مجلد البرنامج
+        return local;
+    }
+
+    // التحقق من وجود نواة البيئات فعلياً داخل envDir()
+    bool isEnvPackDetected() const {
+        const QString root = envDir();
+        return QFile::exists(root + "/Runtime/python/python.exe") ||
+               QFile::exists(root + "/Binaries/platform-tools/adb.exe") ||
+               QDir(root + "/Engines/mtkclient").exists();
+    }
+
+    // وصف نصي للوضع الحالي يظهر في واجهة مركز البيئات
+    QString envModeDescription() const {
+        QString custom = customEnvDirSetting();
+        if (!custom.isEmpty() && QDir(custom).exists()) {
+            return isEnvPackDetected()
+                ? "✔ وضع هجين خارجي (مجلد مخصص ثابت ومكتمل)"
+                : "⚠ مجلد خارجي محدد لكنه لا يحتوي على ملفات LabPack بعد";
+        }
+        QString active = envDir();
+        if (active == appDir() && isEnvPackDetected()) {
+            return "✔ وضع محمول (Portable — البيئات بجانب البرنامج)";
+        }
+        if (active != appDir() && isEnvPackDetected()) {
+            return "✔ وضع هجين تلقائي (تم العثور على " + QDir::toNativeSeparators(active) + ")";
+        }
+        return "⚠ لم يتم العثور على حزمة البيئات (LabPack) — اختر المجلد أو استورد ملف .7z";
+    }
+
+    void setCustomEnvDir(const QString &dirPath) {
+        QSettings s("AbdullahToolCorp", "AbdullahToolPro");
+        s.setValue("LabEnvRootDir", QDir::cleanPath(dirPath));
+        ensureWorkspaces();
+        ensurePythonSiteReady();
+    }
+
+    void resetToAutoEnvDir() {
+        QSettings s("AbdullahToolCorp", "AbdullahToolPro");
+        s.remove("LabEnvRootDir");
+        ensureWorkspaces();
+        ensurePythonSiteReady();
+    }
+
+    QString pluginsDir() const {
+        QString p = envDir() + "/Plugins";
+        QDir().mkpath(p);
+        return p;
+    }
+
     // إنشاء هيكل مجلدات العمل وملفات القواعد الافتراضية تلقائياً عند التشغيل
     void ensureWorkspaces() const {
-        const QString root = appDir();
+        const QString root = envDir();
         const QStringList dirs = {
             root + "/Runtime/python",
             root + "/Runtime/jre",
@@ -70,6 +149,7 @@ public:
             root + "/Engines/wab_tools",
             root + "/DataFiles/Qualcomm_Loaders",
             root + "/DataFiles/MTK_Loaders",
+            root + "/Plugins",
             root + "/Workspaces/Backups",
             root + "/Workspaces/Dumps",
             root + "/Workspaces/Reports",
@@ -96,8 +176,9 @@ public:
     // --- اكتشاف المسارات الفعلية للبيئات والمحركات ---
     QString pythonExe() const {
         QStringList cands = {
-            appDir() + "/Runtime/python/python.exe",
-            appDir() + "/Runtime/venv/Scripts/python.exe"
+            envDir() + "/Runtime/python/python.exe",
+            envDir() + "/Runtime/venv/Scripts/python.exe",
+            appDir() + "/Runtime/python/python.exe"
         };
         for (const QString &p : cands) {
             if (QFile::exists(p)) return p;
@@ -107,14 +188,21 @@ public:
     }
 
     QString javaExe() const {
-        QString bundled = appDir() + "/Runtime/jre/bin/java.exe";
-        if (QFile::exists(bundled)) return bundled;
+        QStringList cands = {
+            envDir() + "/Runtime/jre/bin/java.exe",
+            appDir() + "/Runtime/jre/bin/java.exe"
+        };
+        for (const QString &p : cands) {
+            if (QFile::exists(p)) return p;
+        }
         QString sysJava = QStandardPaths::findExecutable("java");
         return sysJava.isEmpty() ? "java" : sysJava;
     }
 
     QString adbExe() const {
         QStringList cands = {
+            envDir() + "/Binaries/platform-tools/adb.exe",
+            envDir() + "/platform-tools/adb.exe",
             appDir() + "/Binaries/platform-tools/adb.exe",
             appDir() + "/platform-tools/adb.exe"
         };
@@ -126,6 +214,8 @@ public:
 
     QString fastbootExe() const {
         QStringList cands = {
+            envDir() + "/Binaries/platform-tools/fastboot.exe",
+            envDir() + "/platform-tools/fastboot.exe",
             appDir() + "/Binaries/platform-tools/fastboot.exe",
             appDir() + "/platform-tools/fastboot.exe",
             appDir() + "/frp_vivo/fastboot.exe"
@@ -136,18 +226,43 @@ public:
         return "fastboot";
     }
 
+    QString scrcpyExe() const {
+        QStringList cands = {
+            envDir() + "/Binaries/scrcpy/scrcpy.exe",
+            appDir() + "/Binaries/scrcpy/scrcpy.exe",
+            appDir() + "/scrcpy/scrcpy.exe"
+        };
+        for (const QString &p : cands) {
+            if (QFile::exists(p)) return p;
+        }
+        return QString();
+    }
+
     QString uadCliExe() const {
-        QString p = appDir() + "/Binaries/uad-cli.exe";
-        return QFile::exists(p) ? p : QString();
+        QStringList cands = {
+            envDir() + "/Binaries/uad-cli.exe",
+            appDir() + "/Binaries/uad-cli.exe"
+        };
+        for (const QString &p : cands) {
+            if (QFile::exists(p)) return p;
+        }
+        return QString();
     }
 
     QString abeJar() const {
-        QString p = appDir() + "/Binaries/abe.jar";
-        return QFile::exists(p) ? p : QString();
+        QStringList cands = {
+            envDir() + "/Binaries/abe.jar",
+            appDir() + "/Binaries/abe.jar"
+        };
+        for (const QString &p : cands) {
+            if (QFile::exists(p)) return p;
+        }
+        return QString();
     }
 
     QString devconExe() const {
         QStringList cands = {
+            envDir() + "/Binaries/devcon-x64.exe",
             appDir() + "/Binaries/devcon-x64.exe",
             appDir() + "/devcon-x64.exe"
         };
@@ -158,24 +273,43 @@ public:
     }
 
     QString mtkScript() const {
-        QString p = appDir() + "/Engines/mtkclient/mtk.py";
-        return QFile::exists(p) ? p : QString();
+        QStringList cands = {
+            envDir() + "/Engines/mtkclient/mtk.py",
+            appDir() + "/Engines/mtkclient/mtk.py"
+        };
+        for (const QString &p : cands) {
+            if (QFile::exists(p)) return p;
+        }
+        return QString();
     }
 
     QString mtkGuiScript() const {
-        QString p = appDir() + "/Engines/mtkclient/mtk_gui.py";
-        return QFile::exists(p) ? p : QString();
+        QStringList cands = {
+            envDir() + "/Engines/mtkclient/mtk_gui.py",
+            appDir() + "/Engines/mtkclient/mtk_gui.py"
+        };
+        for (const QString &p : cands) {
+            if (QFile::exists(p)) return p;
+        }
+        return QString();
     }
 
     QString mtkInstallerScript() const {
-        QString p = appDir() + "/Engines/mtkclient_installer/mtkclient_installer.py";
-        return QFile::exists(p) ? p : QString();
+        QStringList cands = {
+            envDir() + "/Engines/mtkclient_installer/mtkclient_installer.py",
+            appDir() + "/Engines/mtkclient_installer/mtkclient_installer.py"
+        };
+        for (const QString &p : cands) {
+            if (QFile::exists(p)) return p;
+        }
+        return QString();
     }
 
     QString edlScript() const {
         QStringList cands = {
-            appDir() + "/Engines/edl/edl.py",
-            appDir() + "/Engines/edl/edl"
+            envDir() + "/Engines/edl/edl.py",
+            envDir() + "/Engines/edl/edl",
+            appDir() + "/Engines/edl/edl.py"
         };
         for (const QString &p : cands) {
             if (QFile::exists(p)) return p;
@@ -184,14 +318,9 @@ public:
     }
 
     QString payloadDumperScript() const {
-        QString p = appDir() + "/Engines/payload_dumper/payload_dumper.py";
-        return QFile::exists(p) ? p : QString();
-    }
-
-    QString loaderIndexerScript() const {
         QStringList cands = {
-            appDir() + "/scripts/build_loaders_index.py",
-            appDir() + "/Engines/build_loaders_index.py"
+            envDir() + "/Engines/payload_dumper/payload_dumper.py",
+            appDir() + "/Engines/payload_dumper/payload_dumper.py"
         };
         for (const QString &p : cands) {
             if (QFile::exists(p)) return p;
@@ -199,16 +328,30 @@ public:
         return QString();
     }
 
-    QString uadListsJson() const { return appDir() + "/DataFiles/uad_lists.json"; }
-    QString loadersIndexJson() const { return appDir() + "/DataFiles/loaders_index.json"; }
-    QString playbooksJson() const { return appDir() + "/DataFiles/ai_playbooks.json"; }
-    QString qualcommLoadersDir() const { return appDir() + "/DataFiles/Qualcomm_Loaders"; }
-    QString workspacesDir() const { return appDir() + "/Workspaces"; }
+    QString loaderIndexerScript() const {
+        QStringList cands = {
+            envDir() + "/scripts/build_loaders_index.py",
+            envDir() + "/Engines/build_loaders_index.py",
+            appDir() + "/scripts/build_loaders_index.py"
+        };
+        for (const QString &p : cands) {
+            if (QFile::exists(p)) return p;
+        }
+        return QString();
+    }
+
+    QString uadListsJson() const { return envDir() + "/DataFiles/uad_lists.json"; }
+    QString loadersIndexJson() const { return envDir() + "/DataFiles/loaders_index.json"; }
+    QString playbooksJson() const { return envDir() + "/DataFiles/ai_playbooks.json"; }
+    QString qualcommLoadersDir() const { return envDir() + "/DataFiles/Qualcomm_Loaders"; }
+    QString workspacesDir() const { return envDir() + "/Workspaces"; }
 
     // تجهيز بيئة تنفيذ موحدة تضع جميع البيئات المعزولة في مقدمة PATH
     QProcessEnvironment buildEnhancedEnvironment() const {
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        const QString root = envDir();
         QStringList extraPaths;
+
         QString pyDir = QFileInfo(pythonExe()).absolutePath();
         if (QDir(pyDir).exists()) {
             extraPaths << QDir::toNativeSeparators(pyDir);
@@ -218,13 +361,14 @@ public:
         if (QDir(javaDir).exists()) {
             extraPaths << QDir::toNativeSeparators(javaDir);
         }
-        extraPaths << QDir::toNativeSeparators(appDir() + "/Binaries");
+        extraPaths << QDir::toNativeSeparators(root + "/Binaries");
+        extraPaths << QDir::toNativeSeparators(root + "/Binaries/scrcpy");
         extraPaths << QDir::toNativeSeparators(QFileInfo(adbExe()).absolutePath());
 
         QStringList pyPaths = {
-            QDir::toNativeSeparators(appDir() + "/Engines/mtkclient"),
-            QDir::toNativeSeparators(appDir() + "/Engines/edl"),
-            QDir::toNativeSeparators(appDir() + "/Engines/payload_dumper")
+            QDir::toNativeSeparators(root + "/Engines/mtkclient"),
+            QDir::toNativeSeparators(root + "/Engines/edl"),
+            QDir::toNativeSeparators(root + "/Engines/payload_dumper")
         };
         if (!env.value("PYTHONPATH").isEmpty()) pyPaths << env.value("PYTHONPATH");
 
@@ -235,11 +379,13 @@ public:
         env.insert("PYTHONUNBUFFERED", "1");
         return env;
     }
-    
+
     QString usbdkMsiPath() const {
-        QDir d(appDir() + "/Runtime/drivers");
-        QStringList msis = d.entryList(QStringList() << "*UsbDk*.msi", QDir::Files);
-        if (!msis.isEmpty()) return d.absoluteFilePath(msis.first());
+        for (const QString &base : {envDir(), appDir()}) {
+            QDir d(base + "/Runtime/drivers");
+            QStringList msis = d.entryList(QStringList() << "*UsbDk*.msi", QDir::Files);
+            if (!msis.isEmpty()) return d.absoluteFilePath(msis.first());
+        }
         return QString();
     }
 
@@ -282,19 +428,18 @@ public:
             }
         }
 
-        // 2. إنشاء sitecustomize.py داخل Lib/site-packages
+        // 2. إنشاء sitecustomize.py بمسار نسبي داخل Lib/site-packages ليبقى صالحاً عند نقل مجلد البيئات
         QString spDir = pyDir + "/Lib/site-packages";
         if (QDir(spDir).exists()) {
             QFile sc(spDir + "/sitecustomize.py");
             if (!sc.exists() && sc.open(QIODevice::WriteOnly | QIODevice::Text)) {
-                QString code = QString(
+                QString code =
                     "import os, sys\n"
-                    "for p in [r'%1', r'%2', r'%3']:\n"
-                    "    if os.path.isdir(p) and p not in sys.path:\n"
-                    "        sys.path.insert(0, p)\n"
-                ).arg(QDir::toNativeSeparators(appDir() + "/Engines/mtkclient"),
-                      QDir::toNativeSeparators(appDir() + "/Engines/edl"),
-                      QDir::toNativeSeparators(appDir() + "/Engines/payload_dumper"));
+                    "_base = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', '..'))\n"
+                    "for _sub in ('Engines/mtkclient', 'Engines/edl', 'Engines/payload_dumper'):\n"
+                    "    _p = os.path.normpath(os.path.join(_base, _sub))\n"
+                    "    if os.path.isdir(_p) and _p not in sys.path:\n"
+                    "        sys.path.insert(0, _p)\n";
                 sc.write(code.toUtf8());
                 sc.close();
             }
@@ -371,11 +516,11 @@ public:
 
         probeExe("Python 3 Runtime", "بيئة تشغيل", pythonExe(),
                  "جاهز لتشغيل mtkclient و payload_dumper و edl",
-                 "يرجى وضع بيئة Python في Runtime/python أو تثبيتها");
+                 "يرجى ربط مجلد حزمة البيئات (LabPack) أو تثبيت Python");
 
         probeExe("Java JRE Runtime", "بيئة تشغيل", javaExe(),
                  "جاهز لتشغيل abe.jar لفك ملفات .ab المشفرة",
-                 "يرجى وضع JRE في Runtime/jre أو تثبيت Java");
+                 "يرجى ربط مجلد حزمة البيئات (LabPack) أو تثبيت Java");
 
         probeExe("ADB / Fastboot", "أداة أصلية", adbExe(),
                  "أدوات Android Platform-Tools جاهزة",
@@ -383,11 +528,11 @@ public:
 
         probeFile("UAD-NG CLI (Rust)", "أداة أصلية", uadCliExe(),
                   "جاهز لتنظيف وإدارة حزم الأندرويد",
-                  "غير مبني بعد في Binaries/uad-cli.exe");
+                  "غير متوفر في Binaries/uad-cli.exe");
 
         probeFile("Android Backup Extractor (abe.jar)", "أداة Java", abeJar(),
                   "جاهز لفك وحزم نسخ .ab المحمية بكلمة مرور",
-                  "غير مبني بعد في Binaries/abe.jar");
+                  "غير متوفر في Binaries/abe.jar");
 
         probeFile("MTKClient Engine (mtk.py)", "محرك معالجات", mtkScript(),
                   "محرك MediaTek BROM/Preloader الكامل جاهز",
@@ -416,7 +561,6 @@ public:
                   : "اضغط (فهرسة مجلد اللودرات) لتوليد الفهرس"
         });
 
-        // فحص وجود خدمة UsbDk على ويندوز
         bool usbdkInstalled = checkWindowsServiceExists("UsbDk");
         list.append({
             "تعريف UsbDk (مهم لوضع MTK BROM)",
@@ -465,7 +609,7 @@ private:
 };
 
 // ============================================================================
-// واجهة تبويب: مركز البيئات والمحركات وفهرسة اللودرات
+// واجهة تبويب: مركز البيئات والمحركات وفهرسة اللودرات (يدعم النظام الهجين)
 // ============================================================================
 class RuntimeCenterPage : public QWidget {
 public:
@@ -482,6 +626,8 @@ private:
     LogCallback m_logger;
     QTableWidget *statusTable = nullptr;
     QLabel *summaryBanner = nullptr;
+    QLineEdit *m_envRootEdit = nullptr;
+    QLabel *m_envModeLbl = nullptr;
 
     void logMsg(const QString &msg, const QString &level = "INFO") {
         if (m_logger) m_logger("[Lab-Runtime] " + msg, level);
@@ -509,6 +655,128 @@ private:
         headerRow->addStretch();
         headerRow->addWidget(rescanBtn);
         layout->addLayout(headerRow);
+
+        // بطاقة النظام الهجين: ربط مجلد البيئات الخارجي الثابت أو استيراد حزمة LabPack (.7z / .zip)
+        QFrame *envCard = new QFrame(card);
+        envCard->setObjectName("StatCard");
+        QVBoxLayout *envLay = new QVBoxLayout(envCard);
+        envLay->setContentsMargins(14, 12, 14, 12);
+        envLay->setSpacing(8);
+
+        m_envModeLbl = new QLabel(LabRuntimeManager::instance().envModeDescription(), envCard);
+        m_envModeLbl->setStyleSheet("font-weight: bold; font-size: 13px; color: #A8C7FA;");
+        envLay->addWidget(m_envModeLbl);
+
+        QHBoxLayout *envRow = new QHBoxLayout();
+        m_envRootEdit = new QLineEdit(QDir::toNativeSeparators(LabRuntimeManager::instance().envDir()), envCard);
+        m_envRootEdit->setReadOnly(true);
+
+        QPushButton *pickEnvBtn = new QPushButton("📂 اختيار مجلد البيئات", envCard);
+        pickEnvBtn->setProperty("class", "ActionBtn");
+        connect(pickEnvBtn, &QPushButton::clicked, this, [this]() {
+            QString dir = QFileDialog::getExistingDirectory(
+                this, "اختر مجلد حزمة البيئات (مثل C:\\AbdullahTool_Env)", m_envRootEdit->text());
+            if (dir.isEmpty()) return;
+            LabRuntimeManager::instance().setCustomEnvDir(dir);
+            m_envRootEdit->setText(QDir::toNativeSeparators(LabRuntimeManager::instance().envDir()));
+            m_envModeLbl->setText(LabRuntimeManager::instance().envModeDescription());
+            logMsg("تم ربط مجلد البيئات الخارجي: " + m_envRootEdit->text(), "SUCCESS");
+            refreshStatusTable();
+        });
+
+        QPushButton *importPackBtn = new QPushButton("📦 استيراد حزمة (.7z / .zip)", envCard);
+        importPackBtn->setProperty("class", "SecondaryBtn");
+        connect(importPackBtn, &QPushButton::clicked, this, [this]() {
+            QString pack = QFileDialog::getOpenFileName(
+                this, "اختر ملف حزمة البيئات (AbdullahTool-LabPack-Env.7z)", "",
+                "LabPack Archive (*.7z *.zip);;All Files (*.*)");
+            if (pack.isEmpty()) return;
+
+            QString targetDir = QFileDialog::getExistingDirectory(
+                this, "اختر مجلد فك الحزمة الثابت (يُفضّل C:\\AbdullahTool_Env أو D:\\AbdullahTool_Env)",
+                "C:/");
+            if (targetDir.isEmpty()) return;
+            if (!targetDir.endsWith("AbdullahTool_Env", Qt::CaseInsensitive)) {
+                targetDir = QDir(targetDir).filePath("AbdullahTool_Env");
+            }
+            QDir().mkpath(targetDir);
+
+            QString prog;
+            QStringList args;
+            if (pack.endsWith(".zip", Qt::CaseInsensitive)) {
+                prog = "powershell";
+                args = {"-NoProfile", "-Command",
+                        QString("Expand-Archive -Path '%1' -DestinationPath '%2' -Force")
+                            .arg(QDir::toNativeSeparators(pack).replace("'", "''"),
+                                 QDir::toNativeSeparators(targetDir).replace("'", "''"))};
+            } else {
+                QString sevenZip;
+                QStringList zCands = {
+                    "C:/Program Files/7-Zip/7z.exe",
+                    "C:/Program Files (x86)/7-Zip/7z.exe",
+                    LabRuntimeManager::instance().appDir() + "/7z.exe",
+                    LabRuntimeManager::instance().envDir() + "/Binaries/7z.exe"
+                };
+                for (const QString &zc : zCands) {
+                    if (QFile::exists(zc)) { sevenZip = zc; break; }
+                }
+                if (sevenZip.isEmpty()) sevenZip = QStandardPaths::findExecutable("7z");
+                if (sevenZip.isEmpty()) {
+                    QMessageBox::warning(this, "برنامج 7-Zip غير مثبت",
+                        "لم يتم العثور على 7z.exe على النظام.\nفك ملف .7z يدوياً ببرنامج 7-Zip داخل:\n" +
+                        QDir::toNativeSeparators(targetDir) + "\nثم اضغط (اختيار مجلد البيئات).");
+                    return;
+                }
+                prog = sevenZip;
+                args = {"x", pack, "-o" + QDir::toNativeSeparators(targetDir), "-y"};
+            }
+
+            m_envModeLbl->setText("⏳ جاري فك حزمة البيئات إلى: " + QDir::toNativeSeparators(targetDir) + " ...");
+            logMsg("جاري استخراج حزمة البيئات إلى: " + targetDir, "INFO");
+
+            QProcess *extProc = new QProcess(this);
+            connect(extProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                    [this, extProc, targetDir](int code, QProcess::ExitStatus) {
+                extProc->deleteLater();
+                if (code == 0) {
+                    LabRuntimeManager::instance().setCustomEnvDir(targetDir);
+                    m_envRootEdit->setText(QDir::toNativeSeparators(LabRuntimeManager::instance().envDir()));
+                    m_envModeLbl->setText(LabRuntimeManager::instance().envModeDescription());
+                    refreshStatusTable();
+                    logMsg("✔ اكتمل استيراد وربط حزمة البيئات بنجاح في: " + targetDir, "SUCCESS");
+                    QMessageBox::information(this, "تم التجهيز بنجاح",
+                        "✔ تم استيراد وربط حزمة البيئات في:\n" + QDir::toNativeSeparators(targetDir));
+                } else {
+                    m_envModeLbl->setText("✖ تعذر فك الأرشيف تلقائياً — فكّه بـ 7-Zip في المجلد ثم اختره بزر (اختيار مجلد البيئات).");
+                    logMsg("فشل استخراج حزمة البيئات برمز: " + QString::number(code), "ERROR");
+                }
+            });
+            extProc->start(prog, args);
+        });
+
+        QPushButton *autoEnvBtn = new QPushButton("🔄 تلقائي", envCard);
+        autoEnvBtn->setProperty("class", "SecondaryBtn");
+        connect(autoEnvBtn, &QPushButton::clicked, this, [this]() {
+            LabRuntimeManager::instance().resetToAutoEnvDir();
+            m_envRootEdit->setText(QDir::toNativeSeparators(LabRuntimeManager::instance().envDir()));
+            m_envModeLbl->setText(LabRuntimeManager::instance().envModeDescription());
+            refreshStatusTable();
+        });
+
+        QPushButton *openEnvBtn = new QPushButton("📁 فتح", envCard);
+        openEnvBtn->setProperty("class", "SecondaryBtn");
+        connect(openEnvBtn, &QPushButton::clicked, this, []() {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(LabRuntimeManager::instance().envDir()));
+        });
+
+        envRow->addWidget(new QLabel("مجلد البيئات:", envCard));
+        envRow->addWidget(m_envRootEdit, 1);
+        envRow->addWidget(pickEnvBtn);
+        envRow->addWidget(importPackBtn);
+        envRow->addWidget(autoEnvBtn);
+        envRow->addWidget(openEnvBtn);
+        envLay->addLayout(envRow);
+        layout->addWidget(envCard);
 
         summaryBanner = new QLabel("● جاري فحص حالة البيئات والمحركات...", card);
         summaryBanner->setStyleSheet("background-color: #131314; color: #A8C7FA; border: 1px solid #282A2C; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
@@ -569,7 +837,7 @@ private:
         QPushButton *openDataBtn = new QPushButton("📂 مجلد DataFiles", card);
         openDataBtn->setProperty("class", "SecondaryBtn");
         connect(openDataBtn, &QPushButton::clicked, this, []() {
-            QDesktopServices::openUrl(QUrl::fromLocalFile(LabRuntimeManager::instance().appDir() + "/DataFiles"));
+            QDesktopServices::openUrl(QUrl::fromLocalFile(LabRuntimeManager::instance().envDir() + "/DataFiles"));
         });
 
         actionsRow1->addWidget(indexLoadersBtn);
@@ -614,7 +882,7 @@ private:
         auto &rm = LabRuntimeManager::instance();
         QString script = rm.loaderIndexerScript();
         if (script.isEmpty()) {
-            QMessageBox::warning(this, "سكربت مفقود", "لم يتم العثور على scripts/build_loaders_index.py بجانب الأداة.");
+            QMessageBox::warning(this, "سكربت مفقود", "لم يتم العثور على scripts/build_loaders_index.py في مجلد البيئات.");
             return;
         }
 
@@ -636,12 +904,12 @@ private:
     void installPythonDependencies() {
         auto &rm = LabRuntimeManager::instance();
         QString py = rm.pythonExe();
-        logMsg("جاري تثبيت وتحديث حزم Python الأساسية للمحركات (pyusb, pycryptodome, protobuf, pyserial, colorama, bsdiff4)...", "INFO");
+        logMsg("جاري تثبيت وتحديث حزم Python الأساسية للمحركات (pyusb, pycryptodome, protobuf, pyserial, colorama, bsdiff4, fusepy)...", "INFO");
 
-rm.ensurePythonSiteReady();
+        rm.ensurePythonSiteReady();
         QStringList args = {
-            "-m", "pip", "install", "--upgrade",
-            "colorama", "pyusb", "libusb-package", "pycryptodome", "pycryptodomex",
+            "-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", "--no-build-isolation", "--upgrade",
+            "setuptools", "wheel", "colorama", "pyusb", "libusb-package", "pycryptodome", "pycryptodomex",
             "pyserial", "protobuf", "bsdiff4", "lz4", "zstandard", "fusepy", "mock", "requests"
         };
 
@@ -671,7 +939,7 @@ rm.ensurePythonSiteReady();
             logMsg("تشغيل معالج تعريفات MTKClient / UsbDk...", "INFO");
             QProcess::startDetached(rm.pythonExe(), {instScript});
         } else {
-            QDesktopServices::openUrl(QUrl::fromLocalFile(rm.appDir() + "/Runtime/drivers"));
+            QDesktopServices::openUrl(QUrl::fromLocalFile(rm.envDir() + "/Runtime/drivers"));
             logMsg("تم فتح مجلد Runtime/drivers — ضع حزمة UsbDk MSI أو سكربت mtkclient_installer.py بداخله.", "INFO");
         }
     }
