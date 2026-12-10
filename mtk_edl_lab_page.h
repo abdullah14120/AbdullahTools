@@ -50,6 +50,7 @@ class MtkBromGuardPanel : public QFrame {
 public:
     using LogCallback = std::function<void(const QString&, const QString&)>;
     using ExtraArgsProvider = std::function<QStringList()>;
+    using SimpleCallback = std::function<void()>;
 
     struct PreflightReport {
         bool ready = false;
@@ -80,6 +81,11 @@ public:
     // ربط خيارات Preloader / DA / --crash من تبويب MTK بمحرك الالتقاط
     void setExtraArgsProvider(ExtraArgsProvider provider) {
         m_extraArgsProvider = std::move(provider);
+    }
+
+    // استدعاء اختياري لإعادة تسخين الخادم الخلفي بعد إصلاح مكتبات Python
+    void setOnEnvFixedCallback(SimpleCallback cb) {
+        m_onEnvFixed = std::move(cb);
     }
 
     void triggerRecheck(bool verboseLog = false) {
@@ -126,10 +132,11 @@ public:
 private:
     LogCallback m_logger;
     ExtraArgsProvider m_extraArgsProvider;
-    QLabel      *m_statusBanner = nullptr;
-    QLabel      *m_radarLabel   = nullptr;
-    QPushButton *m_checkBtn     = nullptr;
-    QPushButton *m_fixBtn       = nullptr;
+    SimpleCallback m_onEnvFixed;
+    QLabel      *m_statusBanner   = nullptr;
+    QLabel      *m_radarLabel     = nullptr;
+    QPushButton *m_checkBtn       = nullptr;
+    QPushButton *m_fixBtn         = nullptr;
     QPushButton *m_holdBtn        = nullptr;
     QPushButton *m_nativeCatchBtn = nullptr;
     QPushButton *m_stopHoldBtn    = nullptr;
@@ -139,9 +146,9 @@ private:
     std::thread  m_nativeThread;
     std::atomic<uint64_t> m_nativeSessionId{0};
     std::atomic<bool> m_cancelNativeCatch{false};
-    QTimer      *m_comTimer     = nullptr;
+    QTimer      *m_comTimer       = nullptr;
     QStringList  m_lastComPorts;
-    bool         m_bromHeld     = false;
+    bool         m_bromHeld       = false;
     PreflightReport m_lastReport;
 
     void logMsg(const QString &msg, const QString &level = "INFO") {
@@ -376,6 +383,7 @@ print(json.dumps({
             logMsg(code == 0 ? "✔ اكتمل تثبيت المكتبات الأساسية." : "⚠ انتهى التثبيت برمز: " + QString::number(code),
                    code == 0 ? "SUCCESS" : "WARN");
             runPreFlightCheckAsync(true);
+            if (m_onEnvFixed) m_onEnvFixed();
 
             if (!checkWindowsServiceRunningOrInstalled("UsbDk") &&
                 !checkWindowsServiceRunningOrInstalled("libusb0")) {
@@ -811,6 +819,336 @@ print(json.dumps({
 };
 
 // ============================================================================
+// مدير الخادم الخلفي الساخن لمحرك MTKClient (Zero-Latency Pre-Warmed Worker)
+// ============================================================================
+class MtkWarmWorker : public QObject {
+public:
+    using LineCallback   = std::function<void(const QString&, const QString&)>;
+    using ReadyCallback  = std::function<void(bool)>;
+    using FinishCallback = std::function<void(int)>;
+
+    explicit MtkWarmWorker(LineCallback onLine, ReadyCallback onReady, QObject *parent = nullptr)
+        : QObject(parent), m_onLine(std::move(onLine)), m_onReady(std::move(onReady)) {}
+
+    ~MtkWarmWorker() override {
+        shutdown();
+    }
+
+    bool isWarmReady() const {
+        return m_proc && m_proc->state() == QProcess::Running && m_ready && !m_busy;
+    }
+
+    bool isBusy() const { return m_busy; }
+
+    // بدء تسخين الخادم في الخلفية فور فتح تبويب MTK
+    void startWarmup() {
+        auto &rm = LabRuntimeManager::instance();
+        QString mtkPy  = rm.mtkScript();
+        if (mtkPy.isEmpty() || !QFile::exists(mtkPy)) {
+            notifyReady(false);
+            return;
+        }
+        QString daemon = resolveOrCreateDaemonScript();
+        if (daemon.isEmpty()) {
+            notifyReady(false);
+            return;
+        }
+        if (m_proc && m_proc->state() == QProcess::Running) return;
+
+        shutdown();
+        rm.ensurePythonSiteReady();
+
+        m_ready = false;
+        m_busy  = false;
+        m_lineBuf.clear();
+        m_proc  = new QProcess(this);
+        m_proc->setProcessEnvironment(rm.buildEnhancedEnvironment());
+        m_proc->setWorkingDirectory(QFileInfo(mtkPy).absolutePath());
+        m_proc->setProcessChannelMode(QProcess::MergedChannels);
+
+        connect(m_proc, &QProcess::readyReadStandardOutput, this, [this]() {
+            if (!m_proc) return;
+            m_lineBuf.append(m_proc->readAllStandardOutput());
+            int idx = -1;
+            while ((idx = m_lineBuf.indexOf('\n')) != -1) {
+                QString line = QString::fromUtf8(m_lineBuf.left(idx)).trimmed();
+                m_lineBuf.remove(0, idx + 1);
+                if (line.isEmpty()) continue;
+
+                if (line == "__MTK_DAEMON__:READY") {
+                    m_ready = true;
+                    notifyReady(true);
+                    if (m_onLine) m_onLine("⚡ محرك MTK الخلفي ساخن وجاهز للالتقاط الفوري (0ms).", "SUCCESS");
+                    continue;
+                }
+                if (line == "__MTK_DAEMON__:START") {
+                    continue;
+                }
+                if (line.startsWith("__MTK_DAEMON__:DONE:")) {
+                    int code = line.mid(QString("__MTK_DAEMON__:DONE:").size()).toInt();
+                    m_busy = false;
+                    auto cb = std::move(m_activeFinishCb);
+                    m_activeFinishCb = nullptr;
+                    if (cb) cb(code);
+                    continue;
+                }
+
+                if (m_onLine) m_onLine(line, "OUTPUT");
+            }
+        });
+
+        connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                [this](int code, QProcess::ExitStatus) {
+            bool wasBusy = m_busy;
+            m_ready = false;
+            m_busy  = false;
+            if (m_proc) {
+                m_proc->deleteLater();
+                m_proc = nullptr;
+            }
+            notifyReady(false);
+
+            if (wasBusy && m_activeFinishCb) {
+                auto cb = std::move(m_activeFinishCb);
+                m_activeFinishCb = nullptr;
+                cb(code);
+            }
+
+            // إذا انتهت العملية بسبب os._exit() داخل mtkclient، نعيد تسخين نسخة نظيفة تلقائياً
+            if (!m_shuttingDown) {
+                QTimer::singleShot(500, this, [this]() { startWarmup(); });
+            }
+        });
+
+        m_proc->start(rm.pythonExe(), {"-u", daemon, mtkPy});
+    }
+
+    // إرسال أمر mtk فوراً إلى الخادم الساخن بدون إقلاع Python من جديد
+    bool dispatch(const QStringList &mtkArgs, FinishCallback onFinish) {
+        if (!isWarmReady()) return false;
+
+        auto &rm = LabRuntimeManager::instance();
+        QJsonObject req;
+        req["script"] = rm.mtkScript();
+        QJsonArray arr;
+        for (const QString &a : mtkArgs) arr.append(a);
+        req["args"] = arr;
+
+        m_busy = true;
+        m_activeFinishCb = std::move(onFinish);
+
+        QByteArray payload = QJsonDocument(req).toJson(QJsonDocument::Compact) + "\n";
+        m_proc->write(payload);
+        m_proc->flush();
+        return true;
+    }
+
+    // عند ضغط إيقاف أو تحديث المكتبات: إنهاء العملية فوراً لتحرير UsbDk ثم إعادة التسخين في الخلفية
+    void abortAndRespawn() {
+        m_busy = false;
+        m_ready = false;
+        m_activeFinishCb = nullptr;
+        m_lineBuf.clear();
+        if (m_proc) {
+            m_shuttingDown = true;
+            if (m_proc->state() != QProcess::NotRunning) {
+                m_proc->kill();
+                m_proc->waitForFinished(1200);
+            }
+            m_proc->deleteLater();
+            m_proc = nullptr;
+            m_shuttingDown = false;
+        }
+        notifyReady(false);
+        QTimer::singleShot(300, this, [this]() { startWarmup(); });
+    }
+
+    void shutdown() {
+        m_shuttingDown = true;
+        m_busy = false;
+        m_ready = false;
+        m_activeFinishCb = nullptr;
+        m_lineBuf.clear();
+        if (m_proc) {
+            if (m_proc->state() == QProcess::Running) {
+                m_proc->write("__QUIT__\n");
+                m_proc->waitForFinished(500);
+                if (m_proc->state() != QProcess::NotRunning) {
+                    m_proc->kill();
+                    m_proc->waitForFinished(1000);
+                }
+            }
+            m_proc->deleteLater();
+            m_proc = nullptr;
+        }
+        m_shuttingDown = false;
+    }
+
+private:
+    LineCallback   m_onLine;
+    ReadyCallback  m_onReady;
+    FinishCallback m_activeFinishCb;
+    QProcess      *m_proc = nullptr;
+    QByteArray     m_lineBuf;
+    bool           m_ready = false;
+    bool           m_busy = false;
+    bool           m_shuttingDown = false;
+
+    void notifyReady(bool r) {
+        if (m_onReady) m_onReady(r);
+    }
+
+    static QString daemonSourceCode() {
+        return R"DAEMON(#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+import gc
+import json
+import os
+import runpy
+import sys
+import traceback
+
+READY_TAG = "__MTK_DAEMON__:READY"
+START_TAG = "__MTK_DAEMON__:START"
+DONE_TAG  = "__MTK_DAEMON__:DONE:"
+
+def emit(line: str):
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+def prewarm_mtk_modules(mtk_dir: str):
+    if mtk_dir and os.path.isdir(mtk_dir) and mtk_dir not in sys.path:
+        sys.path.insert(0, mtk_dir)
+
+    py_dir = os.path.dirname(sys.executable)
+    dll_path = os.path.join(py_dir, "libusb-1.0.dll")
+    try:
+        import usb.core
+        import usb.backend.libusb1 as libusb1
+        if os.path.exists(dll_path):
+            libusb1.get_backend(find_library=lambda _: dll_path)
+        else:
+            libusb1.get_backend()
+    except Exception:
+        pass
+
+    heavy_modules = [
+        "colorama",
+        "serial",
+        "lz4",
+        "Cryptodome.Cipher.AES",
+        "Cryptodome.Hash.SHA256",
+        "mtkclient.Library.mtk_class",
+        "mtkclient.Library.mtk_main",
+        "mtkclient.Library.Connection.usblib",
+        "mtkclient.Library.DA.mtk_da_handler",
+    ]
+    for mod in heavy_modules:
+        try:
+            __import__(mod)
+        except Exception:
+            pass
+
+def execute_mtk_command(mtk_script: str, args: list) -> int:
+    old_argv = sys.argv[:]
+    old_cwd = os.getcwd()
+    mtk_dir = os.path.dirname(os.path.abspath(mtk_script))
+    exit_code = 0
+
+    try:
+        os.chdir(mtk_dir)
+        sys.argv = [mtk_script] + [str(a) for a in args]
+        runpy.run_path(mtk_script, run_name="__main__")
+    except SystemExit as se:
+        if isinstance(se.code, int):
+            exit_code = se.code
+        elif se.code is None:
+            exit_code = 0
+        else:
+            emit(str(se.code))
+            exit_code = 1
+    except Exception:
+        traceback.print_exc()
+        exit_code = 1
+    finally:
+        sys.argv = old_argv
+        try:
+            os.chdir(old_cwd)
+        except Exception:
+            pass
+        gc.collect()
+        sys.stdout.flush()
+        sys.stderr.flush()
+
+    return exit_code
+
+def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+    mtk_script = sys.argv[1] if len(sys.argv) > 1 else ""
+    mtk_dir = os.path.dirname(os.path.abspath(mtk_script)) if mtk_script else ""
+
+    prewarm_mtk_modules(mtk_dir)
+    emit(READY_TAG)
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line == "__QUIT__":
+            break
+
+        try:
+            req = json.loads(line)
+            script = req.get("script") or mtk_script
+            args = req.get("args") or []
+        except Exception as e:
+            emit(f"ERROR: Invalid daemon JSON request: {e}")
+            emit(f"{DONE_TAG}1")
+            continue
+
+        emit(START_TAG)
+        code = execute_mtk_command(script, args)
+        emit(f"{DONE_TAG}{code}")
+
+if __name__ == "__main__":
+    main()
+)DAEMON";
+    }
+
+    static QString resolveOrCreateDaemonScript() {
+        auto &rm = LabRuntimeManager::instance();
+        QStringList existingCands = {
+            rm.envDir() + "/scripts/mtk_daemon.py",
+            rm.appDir() + "/scripts/mtk_daemon.py",
+            rm.envDir() + "/Engines/mtkclient/mtk_daemon.py"
+        };
+        for (const QString &p : existingCands) {
+            if (QFile::exists(p)) return p;
+        }
+
+        // إنشاء mtk_daemon.py تلقائياً داخل مجلد البيئات (أو المجلد المؤقت كخيار احتياطي)
+        QString target = rm.envDir() + "/scripts/mtk_daemon.py";
+        QDir().mkpath(rm.envDir() + "/scripts");
+        QFile f(target);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
+            target = QDir::tempPath() + "/abdullah_mtk_daemon.py";
+            f.setFileName(target);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
+                return QString();
+            }
+        }
+        f.write(daemonSourceCode().toUtf8());
+        f.close();
+        return target;
+    }
+};
+
+// ============================================================================
 // صفحة مختبر المعالجات والسوفتوير المتقدم (MediaTek + Qualcomm EDL + ROMs)
 // ============================================================================
 class MtkEdlLabPage : public QWidget {
@@ -821,10 +1159,40 @@ public:
         : QWidget(parent), m_logger(std::move(logger)) {
         LabRuntimeManager::instance().ensurePythonSiteReady();
         buildUi();
+
+        // تشغيل الخادم الخلفي الساخن لمحرك mtkclient فور فتح الصفحة
+        m_warmWorker = new MtkWarmWorker(
+            [this](const QString &line, const QString &lvl) {
+                logMsg(line, lvl);
+                if (line.contains("Waiting for device", Qt::CaseInsensitive) ||
+                    line.contains("Port - Hint", Qt::CaseInsensitive) ||
+                    line.contains("Preloader - Status: Waiting", Qt::CaseInsensitive)) {
+                    setStatus("🟢 المحرك الساخن يلتقط منفذ BROM الآن — وصّل الهاتف وهو مطفأ مع الضغط على زري الصوت!",
+                              true, false, true);
+                }
+            },
+            [this](bool ready) {
+                if (ready && (!m_activeProc || m_activeProc->state() == QProcess::NotRunning) &&
+                    (!m_warmWorker || !m_warmWorker->isBusy())) {
+                    setStatus("⚡ محرك MTK الساخن جاهز (0ms) — اضغط سحب boot أو أي عملية ووصّل الهاتف فوراً.", false, false);
+                }
+            },
+            this
+        );
+
+        if (m_bromGuard) {
+            m_bromGuard->setOnEnvFixedCallback([this]() {
+                if (m_warmWorker) m_warmWorker->abortAndRespawn();
+            });
+        }
+        QTimer::singleShot(700, this, [this]() {
+            if (m_warmWorker) m_warmWorker->startWarmup();
+        });
     }
 
     ~MtkEdlLabPage() override {
-        stopActiveEngine();
+        if (m_warmWorker) m_warmWorker->shutdown();
+        stopActiveEngine(false);
     }
 
 private:
@@ -833,6 +1201,7 @@ private:
     QLabel *m_statusBanner = nullptr;
     QPushButton *m_stopBtn = nullptr;
     MtkBromGuardPanel *m_bromGuard = nullptr;
+    MtkWarmWorker *m_warmWorker = nullptr;
 
     // عناصر MediaTek + ثبات وضع البروم
     QLineEdit *mtkCustomCmdInput = nullptr;
@@ -861,6 +1230,11 @@ private:
         if (m_logger) m_logger("[Chipset-Lab] " + msg, level);
     }
 
+    bool isAnyEngineBusy() const {
+        return (m_activeProc && m_activeProc->state() != QProcess::NotRunning) ||
+               (m_warmWorker && m_warmWorker->isBusy());
+    }
+
     void setStatus(const QString &text, bool busy = false, bool isError = false, bool isReadySignal = false) {
         m_statusBanner->setText(text);
         m_stopBtn->setEnabled(busy);
@@ -875,8 +1249,19 @@ private:
         }
     }
 
-    void stopActiveEngine() {
+    void stopActiveEngine(bool allowWarmRespawn = true) {
         if (m_bromGuard) m_bromGuard->stopHoldProcess();
+
+        if (m_warmWorker && m_warmWorker->isBusy()) {
+            if (allowWarmRespawn) {
+                m_warmWorker->abortAndRespawn();
+                setStatus("⏹ تم إيقاف المحرك الساخن وجاري إعادة تسخينه...", false, false);
+            } else {
+                m_warmWorker->shutdown();
+            }
+            logMsg("⏹ تم إيقاف عملية المحرك الساخن يدوياً.", "WARN");
+        }
+
         if (m_activeProc && m_activeProc->state() != QProcess::NotRunning) {
             m_activeProc->kill();
             m_activeProc->waitForFinished(1500);
@@ -888,7 +1273,7 @@ private:
                             const QString &workDir, const QString &taskTitle,
                             const QString &waitingHint = QString(),
                             bool recheckBromGuardOnFinish = false) {
-        if (m_activeProc && m_activeProc->state() != QProcess::NotRunning) {
+        if (isAnyEngineBusy()) {
             QMessageBox::information(this, "عملية قيد التنفيذ", "يوجد محرك يعمل حالياً في مختبر المعالجات. أوقفه أولاً أو انتظر انتهاءه.");
             return;
         }
@@ -942,8 +1327,9 @@ private:
                 m_activeProc->deleteLater();
                 m_activeProc = nullptr;
             }
-            if (recheckBromGuardOnFinish && m_bromGuard) {
-                m_bromGuard->triggerRecheck(true);
+            if (recheckBromGuardOnFinish) {
+                if (m_bromGuard) m_bromGuard->triggerRecheck(true);
+                if (m_warmWorker) m_warmWorker->abortAndRespawn();
             }
         });
 
@@ -974,7 +1360,7 @@ private:
         hdr->addWidget(m_stopBtn);
         layout->addLayout(hdr);
 
-        m_statusBanner = new QLabel("● جاهز: اضغط على العملية المطلوبة أولاً وانتظر الإشارة الخضراء، ثم وصّل الهاتف وهو مطفأ مع الضغط على زري الصوت.", card);
+        m_statusBanner = new QLabel("● جاري تسخين محرك MTK الخلفي... اضغط على العملية المطلوبة ثم وصّل الهاتف وهو مطفأ مع الضغط على زري الصوت.", card);
         m_statusBanner->setStyleSheet("background-color: #131314; color: #6DD58C; border: 1px solid #282A2C; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
         layout->addWidget(m_statusBanner);
 
@@ -1010,7 +1396,7 @@ private:
     }
 
     // =========================================================================
-    // 1. تبويب MediaTek (حارس BROM الذكي + mtkclient)
+    // 1. تبويب MediaTek (حارس BROM الذكي + الخادم الخلفي الساخن + mtkclient)
     // =========================================================================
     QStringList buildMtkExtraFlags() const {
         QStringList flags;
@@ -1036,6 +1422,11 @@ private:
     }
 
     void runMtkOp(const QStringList &opArgs, const QString &title, bool askConfirm = false) {
+        if (isAnyEngineBusy()) {
+            QMessageBox::information(this, "عملية قيد التنفيذ", "يوجد محرك يعمل حالياً في مختبر المعالجات. أوقفه أولاً أو انتظر انتهاءه.");
+            return;
+        }
+
         if (m_bromGuard) {
             m_bromGuard->stopHoldProcess();
             if (!m_bromGuard->ensureEnvironmentReadySync()) return;
@@ -1052,6 +1443,29 @@ private:
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (ans != QMessageBox::Yes) return;
         }
+
+        // المسار السريع: إرسال مباشر للخادم الخلفي الساخن (0ms بدون إعادة إقلاع Python)
+        QStringList fullArgs = buildMtkExtraFlags();
+        fullArgs.append(opArgs);
+
+        if (m_warmWorker && m_warmWorker->isWarmReady()) {
+            setStatus("🟢 المحرك الساخن يعمل الآن (" + title + ") — أطفئ الهاتف واضغط زري الصوت ووصّل USB فوراً!",
+                      true, false, true);
+            logMsg("⚡ إرسال فوري للخادم الساخن: mtk " + fullArgs.join(" "), "INFO");
+            m_warmWorker->dispatch(fullArgs, [this, title](int code) {
+                if (code == 0) {
+                    setStatus("✔ اكتملت العملية بنجاح: " + title, false, false);
+                    logMsg("✔ اكتمل: " + title, "SUCCESS");
+                } else {
+                    setStatus("⚠ انتهت العملية برمز (" + QString::number(code) + "): " + title, false, true);
+                    logMsg("انتهت العملية برمز خروج: " + QString::number(code), "ERROR");
+                }
+            });
+            return;
+        }
+
+        // مسار احتياطي تلقائي إذا لم يكتمل تسخين الخادم بعد
+        if (m_warmWorker) m_warmWorker->startWarmup();
         QString waitMsg = "⏳ جاري تسخين محرك Python (" + title + ") — لا توصّل الهاتف إلا عند تحول الشريط للأخضر (أو وصّله إذا كان مثبتاً مسبقاً في BROM)...";
         launchAsyncProcess(rm.pythonExe(), buildMtkBaseArgs(opArgs),
                            QFileInfo(rm.mtkScript()).absolutePath(), title, waitMsg);
