@@ -282,6 +282,18 @@ public:
         }
         return QString();
     }
+    
+    QString mtkDaemonScript() const {
+        QStringList cands = {
+            envDir() + "/scripts/mtk_daemon.py",
+            appDir() + "/scripts/mtk_daemon.py",
+            envDir() + "/Engines/mtkclient/mtk_daemon.py"
+        };
+        for (const QString &p : cands) {
+            if (QFile::exists(p)) return p;
+        }
+        return QString();
+    }
 
     QString mtkGuiScript() const {
         QStringList cands = {
