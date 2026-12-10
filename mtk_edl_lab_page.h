@@ -939,7 +939,7 @@ public:
 
         QByteArray payload = QJsonDocument(req).toJson(QJsonDocument::Compact) + "\n";
         m_proc->write(payload);
-        m_proc->flush();
+        m_proc->waitForBytesWritten(1000);
         return true;
     }
 
