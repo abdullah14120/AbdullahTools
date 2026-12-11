@@ -50,7 +50,7 @@ jobs:
         cmd /c "`"$vcvars`" && cmake -B build && cmake --build build --config Release"
         if ($LASTEXITCODE -ne 0) { throw "CMake build failed!" }
 
-    - name: 4. تجهيز حزمة النواة dist_core (Exe + Ela + Qt + Fonts)
+    - name: 4. تجهيز حزمة النواة dist_core (Exe + Ela + Qt + TLS + Fonts)
       if: github.event_name == 'push' || inputs.build_mode == 'core' || inputs.build_mode == 'full'
       shell: pwsh
       run: |
@@ -72,11 +72,37 @@ jobs:
         if (-not $qtBin) {
             $qtBin = (Get-ChildItem -Path "D:\a" -Recurse -Filter "windeployqt.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName)
         }
-        if ($qtBin -and (Test-Path $qtBin)) {
-            & $qtBin --release --no-translations dist_core/AbdullahTool.exe
-        } else {
+        if (-not ($qtBin -and (Test-Path $qtBin))) {
             throw "windeployqt.exe not found!"
         }
+
+        & $qtBin --release --no-translations --force "dist_core/AbdullahTool.exe"
+        if ($LASTEXITCODE -ne 0) { throw "windeployqt failed!" }
+
+        # ضمان تضمين طبقة TLS الأصلية في ويندوز (Schannel) لتشغيل HTTPS مع Gemini API
+        $qtRoot    = Split-Path (Split-Path $qtBin -Parent) -Parent
+        $qtTlsDir  = Join-Path $qtRoot "plugins\tls"
+        $outTlsDir = "dist_core\tls"
+        New-Item -ItemType Directory -Force -Path $outTlsDir | Out-Null
+
+        foreach ($dll in @("qschannelbackend.dll", "qcertonlybackend.dll")) {
+            $src = Join-Path $qtTlsDir $dll
+            if (Test-Path $src) {
+                Copy-Item $src -Destination $outTlsDir -Force
+            }
+        }
+
+        # إزالة qopensslbackend.dll لتجنب تحذيرات نقص مكتبات OpenSSL واعتماد Windows Schannel مباشرة
+        $osslDll = Join-Path $outTlsDir "qopensslbackend.dll"
+        if (Test-Path $osslDll) { Remove-Item $osslDll -Force }
+
+        if (-not (Test-Path "dist_core\Qt6Network.dll")) {
+            throw "FATAL: Qt6Network.dll is missing from dist_core!"
+        }
+        if (-not (Test-Path (Join-Path $outTlsDir "qschannelbackend.dll"))) {
+            throw "FATAL: qschannelbackend.dll is missing from $outTlsDir — HTTPS requests will fail!"
+        }
+        Write-Host "✔ Verified Qt6 TLS Schannel backend in $outTlsDir"
 
         $fontUrls = @{
             "IBMPlexSansArabic-Regular.ttf"  = "https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexsansarabic/IBMPlexSansArabic-Regular.ttf"
