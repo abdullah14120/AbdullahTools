@@ -40,6 +40,12 @@ struct PluginInputSpec {
     bool required = false;
 };
 
+struct PluginPresetAction {
+    QString label;        // عنوان الزر السريع
+    QString args;         // وسائط سطر الأوامر الممررة عند الضغط
+    QString style;        // action | secondary | danger
+};
+
 struct LabPluginInfo {
     QString id;
     QString name;
@@ -53,11 +59,18 @@ struct LabPluginInfo {
     bool hasRequirements = false;
     bool depsInstalled = false;
     bool isFromManifest = false;
+
+    // خصائص التبويب الديناميكي العلوي
+    bool asTab = false;
+    QString tabTitle;
+    QString tabIcon;
+    QString tabColor;
+    QList<PluginPresetAction> presets;
     QList<PluginInputSpec> inputs;
 };
 
 // ============================================================================
-// 1. سجل الإضافات الموحد (يُستخدم من الواجهة ومن الوكيل الذكي ai_repair_agent.h)
+// 1. سجل الإضافات الموحد (يُستخدم من الواجهة والوكيل الذكي والتبويبات الديناميكية)
 // ============================================================================
 class LabPluginRegistry {
 public:
@@ -66,7 +79,7 @@ public:
         return inst;
     }
 
-  QString pluginsRootDir() const {
+    QString pluginsRootDir() const {
         return LabRuntimeManager::instance().pluginsDir();
     }
 
@@ -85,12 +98,12 @@ public:
             QString baseName = QFileInfo(zipName).completeBaseName();
             QString destDir = root.absoluteFilePath(baseName);
 
-            QString psCmd = QString("Expand-Archive -Path '%1' -DestinationPath '%2' -Force")
+            QString psCmd = QString("Expand-Archive -LiteralPath '%1' -DestinationPath '%2' -Force")
                                 .arg(QDir::toNativeSeparators(zipFull).replace("'", "''"),
                                      QDir::toNativeSeparators(destDir).replace("'", "''"));
             QProcess p;
             p.start("powershell", {"-NoProfile", "-Command", psCmd});
-            if (p.waitForFinished(30000) && p.exitCode() == 0) {
+            if (p.waitForFinished(120000) && p.exitCode() == 0) {
                 flattenSingleNestedFolder(destDir);
                 QString archivedPath = archiveDir + "/" + zipName;
                 if (QFile::exists(archivedPath)) QFile::remove(archivedPath);
@@ -121,7 +134,6 @@ public:
                     m_plugins.append(info);
                 }
             } else {
-                // مجلد بدون plugin.json: نبحث عن نقطة تشغيل تلقائية بداخله
                 LabPluginInfo autoInfo;
                 if (autoDetectFolderPlugin(fullDir, dirName, autoInfo)) {
                     m_plugins.append(autoInfo);
@@ -146,6 +158,9 @@ public:
             info.aiEnabled = true;
             info.aiDescription = "إضافة سكربت فردي (" + fileName + ") موضوعة في مجلد Plugins.";
             info.isFromManifest = false;
+            info.tabTitle = fi.completeBaseName();
+            info.tabIcon = defaultIconForRuntime(info.runtime);
+            info.tabColor = "#0EA5E9";
             m_plugins.append(info);
         }
 
@@ -153,6 +168,76 @@ public:
     }
 
     const QList<LabPluginInfo>& cachedPlugins() const { return m_plugins; }
+
+    // إرجاع الإضافات المفعّل لها خيار التبويب المستقل (as_tab: true) لدمجها في الشريط العلوي
+    QList<LabPluginInfo> tabPlugins(bool rescan = true) {
+        if (rescan) {
+            autoExtractPendingZips();
+            scanAllPlugins();
+        }
+        QList<LabPluginInfo> res;
+        for (const auto &p : m_plugins) {
+            if (p.asTab) res.append(p);
+        }
+        return res;
+    }
+
+    // تثبيت أو إلغاء تثبيت أي إضافة كتبويب مستقل وحفظ الإعداد تلقائياً في plugin.json
+    bool setPluginAsTab(LabPluginInfo &info, bool enable) {
+        QDir root(pluginsRootDir());
+        QString targetDir = info.pluginDir;
+        QString entryFileName = QFileInfo(info.entryPath).fileName();
+
+        // إذا كانت إضافة سكربت فردي موضوعة مباشرة في Plugins/ نضعها في مجلدها الخاص لإنشاء plugin.json
+        if (QDir(targetDir).canonicalPath() == root.canonicalPath()) {
+            QString newDir = root.absoluteFilePath(info.id);
+            QDir().mkpath(newDir);
+            QString movedEntry = newDir + "/" + entryFileName;
+            if (QFile::exists(movedEntry)) QFile::remove(movedEntry);
+            if (!QFile::rename(info.entryPath, movedEntry)) {
+                if (!QFile::copy(info.entryPath, movedEntry)) return false;
+                QFile::remove(info.entryPath);
+            }
+            targetDir = newDir;
+            info.pluginDir = newDir;
+            info.entryPath = movedEntry;
+        }
+
+        QString manifestPath = targetDir + "/plugin.json";
+        QJsonObject obj;
+        if (QFile::exists(manifestPath)) {
+            QFile rf(manifestPath);
+            if (rf.open(QIODevice::ReadOnly)) {
+                QJsonDocument doc = QJsonDocument::fromJson(rf.readAll());
+                if (doc.isObject()) obj = doc.object();
+                rf.close();
+            }
+        } else {
+            obj["id"] = info.id;
+            obj["name"] = info.name;
+            obj["category"] = info.category;
+            obj["runtime"] = info.runtime;
+            obj["entry"] = QDir(targetDir).relativeFilePath(info.entryPath);
+            obj["risk"] = info.risk;
+            obj["ai_enabled"] = info.aiEnabled;
+            obj["ai_description"] = info.aiDescription;
+            obj["inputs"] = QJsonArray();
+        }
+
+        obj["as_tab"] = enable;
+        if (!obj.contains("tab_title")) obj["tab_title"] = info.tabTitle.isEmpty() ? info.name : info.tabTitle;
+        if (!obj.contains("tab_icon")) obj["tab_icon"] = info.tabIcon.isEmpty() ? defaultIconForRuntime(info.runtime) : info.tabIcon;
+        if (!obj.contains("tab_color")) obj["tab_color"] = info.tabColor.isEmpty() ? "#0EA5E9" : info.tabColor;
+
+        QFile wf(manifestPath);
+        if (!wf.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) return false;
+        wf.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+        wf.close();
+
+        info.asTab = enable;
+        info.isFromManifest = true;
+        return true;
+    }
 
     bool findById(const QString &pluginId, LabPluginInfo &out) {
         if (m_plugins.isEmpty()) scanAllPlugins();
@@ -235,7 +320,6 @@ public:
             return "ERROR: Plugin not found in Plugins/: " + pluginId;
         }
 
-        // تثبيت requirements.txt تلقائياً لمرة واحدة إن وُجدت
         if (info.hasRequirements && !info.depsInstalled) {
             QString reqPath = info.pluginDir + "/requirements.txt";
             QProcess pip;
@@ -269,6 +353,14 @@ public:
         return out.isEmpty() ? QString("(ExitCode=%1, no output)").arg(p.exitCode()) : out;
     }
 
+    static QString defaultIconForRuntime(const QString &rt) {
+        if (rt == "python") return "🐍";
+        if (rt == "powershell") return "💠";
+        if (rt == "java") return "☕";
+        if (rt == "exe") return "⚙️";
+        return "🧩";
+    }
+
 private:
     LabPluginRegistry() = default;
     QList<LabPluginInfo> m_plugins;
@@ -288,7 +380,6 @@ private:
         return "exe";
     }
 
-    // إذا احتوى ملف الـ ZIP على مجلد وحيد بالداخل (مثل tool-main/) نقوم بتسطيحه تلقائياً
     static void flattenSingleNestedFolder(const QString &dirPath) {
         QDir d(dirPath);
         QStringList files = d.entryList(QDir::Files);
@@ -329,6 +420,21 @@ private:
         info.hasRequirements = QFile::exists(dirPath + "/requirements.txt");
         info.depsInstalled = QFile::exists(dirPath + "/.deps_installed");
         info.isFromManifest = true;
+
+        // قراءة خصائص التبويب الديناميكي العلوي
+        info.asTab = o.value("as_tab").toBool(false);
+        info.tabTitle = o.value("tab_title").toString(info.name);
+        info.tabIcon = o.value("tab_icon").toString(defaultIconForRuntime(info.runtime));
+        info.tabColor = o.value("tab_color").toString("#0EA5E9");
+
+        for (const QJsonValue &pv : o.value("presets").toArray()) {
+            QJsonObject po = pv.toObject();
+            PluginPresetAction act;
+            act.label = po.value("label").toString().trimmed();
+            act.args = po.value("args").toString().trimmed();
+            act.style = po.value("style").toString("secondary").toLower();
+            if (!act.label.isEmpty()) info.presets.append(act);
+        }
 
         for (const QJsonValue &iv : o.value("inputs").toArray()) {
             QJsonObject io = iv.toObject();
@@ -378,74 +484,42 @@ private:
         info.hasRequirements = QFile::exists(dirPath + "/requirements.txt");
         info.depsInstalled = QFile::exists(dirPath + "/.deps_installed");
         info.isFromManifest = false;
+        info.tabTitle = dirName;
+        info.tabIcon = defaultIconForRuntime(info.runtime);
+        info.tabColor = "#0EA5E9";
         return true;
     }
 };
 
 // ============================================================================
-// 2. واجهة تبويب: مدير الإضافات الديناميكي (PluginManagerPage)
+// 2. صفحة تشغيل إضافة مستقلة (تُستخدم كتبويب علوي ديناميكي وداخل مدير الإضافات)
 // ============================================================================
-class PluginManagerPage : public QWidget {
+class PluginRunnerWidget : public QWidget {
 public:
     using LogCallback = std::function<void(const QString&, const QString&)>;
+    using MissingModCallback = std::function<void(const QString&)>;
 
-    explicit PluginManagerPage(LogCallback logger, QWidget *parent = nullptr)
-        : QWidget(parent), m_logger(std::move(logger)) {
+    explicit PluginRunnerWidget(LogCallback logger, bool standaloneCard = true, QWidget *parent = nullptr)
+        : QWidget(parent), m_logger(std::move(logger)), m_standaloneCard(standaloneCard) {
         buildUi();
-        refreshPluginsList();
     }
 
-    ~PluginManagerPage() override {
+    PluginRunnerWidget(const LabPluginInfo &info, LogCallback logger, bool standaloneCard = true, QWidget *parent = nullptr)
+        : QWidget(parent), m_logger(std::move(logger)), m_standaloneCard(standaloneCard) {
+        buildUi();
+        setPlugin(info);
+    }
+
+    ~PluginRunnerWidget() override {
         stopActivePlugin();
     }
 
-private:
-    LogCallback m_logger;
-    QProcess *m_activeProc = nullptr;
-    QList<LabPluginInfo> m_plugins;
-    int m_selectedIndex = -1;
-
-    // عناصر الواجهة
-    QLabel *m_statusBanner = nullptr;
-    QLineEdit *m_searchInput = nullptr;
-    QListWidget *m_listWidget = nullptr;
-
-    QLabel *m_titleLbl = nullptr;
-    QLabel *m_metaLbl = nullptr;
-    QLabel *m_descLbl = nullptr;
-    QScrollArea *m_inputsScroll = nullptr;
-    QLineEdit *m_extraArgsInput = nullptr;
-    QPushButton *m_runBtn = nullptr;
-    QPushButton *m_installDepsBtn = nullptr;
-    QPushButton *m_stopBtn = nullptr;
-    QLineEdit *m_quickPkgInput = nullptr;
-    QPushButton *m_quickPipBtn = nullptr;
-
-    // مراجع الحقول الديناميكية المولّدة للإضافة المحددة حالياً
-    struct BoundInputField {
-        PluginInputSpec spec;
-        QLineEdit *lineEdit = nullptr;
-        QComboBox *combo = nullptr;
-        QCheckBox *checkBox = nullptr;
-    };
-    QList<BoundInputField> m_boundFields;
-
-    void logMsg(const QString &msg, const QString &level = "INFO") {
-        if (m_logger) m_logger("[Plugins] " + msg, level);
+    void setOnMissingModuleCallback(MissingModCallback cb) {
+        m_onMissingModule = std::move(cb);
     }
 
-    void setStatus(const QString &text, bool busy = false, bool isError = false) {
-        m_statusBanner->setText(text);
-        m_stopBtn->setEnabled(busy);
-        m_runBtn->setEnabled(!busy && m_selectedIndex >= 0);
-        if (m_quickPipBtn) m_quickPipBtn->setEnabled(!busy);
-        if (isError) {
-            m_statusBanner->setStyleSheet("background-color: #3C1919; color: #F2B8B5; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
-        } else if (busy) {
-            m_statusBanner->setStyleSheet("background-color: #3C2F19; color: #FCD34D; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
-        } else {
-            m_statusBanner->setStyleSheet("background-color: #0F5223; color: #6DD58C; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
-        }
+    bool isRunning() const {
+        return m_activeProc && m_activeProc->state() != QProcess::NotRunning;
     }
 
     void stopActivePlugin() {
@@ -456,256 +530,33 @@ private:
         }
     }
 
-    void buildUi() {
-        QVBoxLayout *outer = new QVBoxLayout(this);
-        outer->setContentsMargins(0, 0, 0, 0);
-
-        QFrame *card = new QFrame(this);
-        card->setObjectName("Card");
-        QVBoxLayout *layout = new QVBoxLayout(card);
-        layout->setContentsMargins(18, 14, 18, 14);
-        layout->setSpacing(10);
-
-        // الشريط العلوي
-        QHBoxLayout *hdr = new QHBoxLayout();
-        QLabel *title = new QLabel("🧩 مدير الإضافات الديناميكي (Drop-In Plugins — بدون تعديل الكود أو إعادة البناء)", card);
-        title->setStyleSheet("font-size: 15px; font-weight: bold; color: #E3E3E3;");
-
-        QPushButton *importBtn = new QPushButton("📥 استيراد إضافة (.zip / .py / .ps1 / .exe)", card);
-        importBtn->setProperty("class", "ActionBtn");
-        connect(importBtn, &QPushButton::clicked, this, [this]() { importNewPluginFile(); });
-
-        QPushButton *sampleBtn = new QPushButton("✨ إنشاء مثال", card);
-        sampleBtn->setProperty("class", "SecondaryBtn");
-        connect(sampleBtn, &QPushButton::clicked, this, [this]() { createSamplePluginTemplate(); });
-
-        QPushButton *openDirBtn = new QPushButton("📂 مجلد Plugins", card);
-        openDirBtn->setProperty("class", "SecondaryBtn");
-        connect(openDirBtn, &QPushButton::clicked, this, []() {
-            QDesktopServices::openUrl(QUrl::fromLocalFile(LabPluginRegistry::instance().pluginsRootDir()));
-        });
-
-        QPushButton *refreshBtn = new QPushButton("🔄 تحديث", card);
-        refreshBtn->setProperty("class", "SecondaryBtn");
-        connect(refreshBtn, &QPushButton::clicked, this, [this]() { refreshPluginsList(); });
-
-        hdr->addWidget(title);
-        hdr->addStretch();
-        hdr->addWidget(importBtn);
-        hdr->addWidget(sampleBtn);
-        hdr->addWidget(openDirBtn);
-        hdr->addWidget(refreshBtn);
-        layout->addLayout(hdr);
-
-        m_statusBanner = new QLabel("● ضع أي سكربت أو ملف .zip أو مجلد يحتوي على plugin.json داخل Plugins/ ثم اضغط (تحديث).", card);
-        m_statusBanner->setStyleSheet("background-color: #131314; color: #A8C7FA; border: 1px solid #282A2C; border-radius: 8px; padding: 7px 14px; font-weight: bold; font-size: 12px;");
-        layout->addWidget(m_statusBanner);
-
-        // المقسم الرئيسي: قائمة الإضافات (يمين) + لوحة التشغيل الديناميكية (يسار)
-        QSplitter *splitter = new QSplitter(Qt::Horizontal, card);
-
-        // --- اللوحة اليمنى: القائمة والبحث ---
-        QWidget *leftPane = new QWidget(splitter);
-        QVBoxLayout *leftLay = new QVBoxLayout(leftPane);
-        leftLay->setContentsMargins(0, 0, 0, 0);
-        leftLay->setSpacing(8);
-
-        m_searchInput = new QLineEdit(leftPane);
-        m_searchInput->setPlaceholderText("🔍 بحث في الإضافات...");
-        connect(m_searchInput, &QLineEdit::textChanged, this, [this]() { filterListDisplay(); });
-        leftLay->addWidget(m_searchInput);
-
-        m_listWidget = new QListWidget(leftPane);
-        m_listWidget->setStyleSheet(R"CSS(
-            QListWidget {
-                background-color: #131314;
-                border: 1px solid #282A2C;
-                border-radius: 10px;
-                color: #E3E3E3;
-                padding: 5px;
-                font-size: 13px;
-            }
-            QListWidget::item {
-                padding: 9px 10px;
-                border-radius: 8px;
-                margin-bottom: 3px;
-            }
-            QListWidget::item:selected {
-                background-color: #004A77;
-                color: #C2E7FF;
-                font-weight: bold;
-            }
-            QListWidget::item:hover {
-                background-color: #282A2C;
-            }
-        )CSS");
-        connect(m_listWidget, &QListWidget::currentRowChanged, this, [this](int) { onPluginSelected(); });
-        leftLay->addWidget(m_listWidget, 1);
-
-        // --- اللوحة اليسرى: التفاصيل والمدخلات الديناميكية ---
-        QFrame *rightPane = new QFrame(splitter);
-        rightPane->setStyleSheet("QFrame { background-color: #131314; border: 1px solid #282A2C; border-radius: 10px; }");
-        QVBoxLayout *rightLay = new QVBoxLayout(rightPane);
-        rightLay->setContentsMargins(16, 14, 16, 14);
-        rightLay->setSpacing(10);
-
-        m_titleLbl = new QLabel("اختر إضافة من القائمة لعرض خياراتها وتشغيلها", rightPane);
-        m_titleLbl->setStyleSheet("font-size: 16px; font-weight: bold; color: #A8C7FA; border: none;");
-        rightLay->addWidget(m_titleLbl);
-
-        m_metaLbl = new QLabel("", rightPane);
-        m_metaLbl->setStyleSheet("font-size: 12px; color: #FCD34D; border: none;");
-        rightLay->addWidget(m_metaLbl);
-
-        m_descLbl = new QLabel("أي إضافة تملك ai_enabled: true يتم ربطها تلقائياً بالوكيل الذكي ليستخدمها أثناء التشخيص والإصلاح.", rightPane);
-        m_descLbl->setWordWrap(true);
-        m_descLbl->setStyleSheet("font-size: 12px; color: #C4C7C5; border: none;");
-        rightLay->addWidget(m_descLbl);
-
-        m_inputsScroll = new QScrollArea(rightPane);
-        m_inputsScroll->setWidgetResizable(true);
-        m_inputsScroll->setFrameShape(QFrame::NoFrame);
-        m_inputsScroll->setStyleSheet("QScrollArea { background: transparent; border: none; }");
-        rightLay->addWidget(m_inputsScroll, 1);
-
-        // خانة وسائط إضافية اختيارية
-        QHBoxLayout *extraRow = new QHBoxLayout();
-        QLabel *extraLbl = new QLabel("وسائط إضافية:", rightPane);
-        extraLbl->setStyleSheet("border: none; color: #C4C7C5;");
-        m_extraArgsInput = new QLineEdit(rightPane);
-        m_extraArgsInput->setPlaceholderText("اختياري: أي وسائط سطر أوامر إضافية (مثال: --verbose --port COM5)...");
-        extraRow->addWidget(extraLbl);
-        extraRow->addWidget(m_extraArgsInput, 1);
-        rightLay->addLayout(extraRow);
-
-        // أزرار التشغيل والمكتبات والإيقاف
-        QHBoxLayout *btnRow = new QHBoxLayout();
-        m_runBtn = new QPushButton("▶️ تشغيل الإضافة الآن", rightPane);
-        m_runBtn->setProperty("class", "ActionBtn");
-        m_runBtn->setEnabled(false);
-        connect(m_runBtn, &QPushButton::clicked, this, [this]() { runSelectedPlugin(); });
-
-        m_installDepsBtn = new QPushButton("🐍 تثبيت مكتبات الإضافة (requirements.txt)", rightPane);
-        m_installDepsBtn->setProperty("class", "SecondaryBtn");
+    void clearPlugin() {
+        m_hasPlugin = false;
+        m_boundFields.clear();
+        clearLayout(m_presetsLay);
+        m_presetsHost->setVisible(false);
+        m_titleLbl->setText("اختر إضافة من القائمة لعرض خياراتها وتشغيلها");
+        m_metaLbl->clear();
+        m_descLbl->setText("أي إضافة تملك ai_enabled: true تُربط تلقائياً بالوكيل الذكي، ويمكن تثبيتها كتبويب علوي مستقل.");
+        m_inputsScroll->setWidget(new QWidget());
         m_installDepsBtn->setVisible(false);
-        connect(m_installDepsBtn, &QPushButton::clicked, this, [this]() { installSelectedPluginDeps(); });
-
-        m_stopBtn = new QPushButton("⏹ إيقاف", rightPane);
-        m_stopBtn->setProperty("class", "DangerBtn");
-        m_stopBtn->setEnabled(false);
-        connect(m_stopBtn, &QPushButton::clicked, this, [this]() { stopActivePlugin(); });
-
-        btnRow->addWidget(m_runBtn);
-        btnRow->addWidget(m_installDepsBtn);
-        btnRow->addStretch();
-        btnRow->addWidget(m_stopBtn);
-        rightLay->addLayout(btnRow);
-
-        splitter->addWidget(leftPane);
-        splitter->addWidget(rightPane);
-        splitter->setSizes({290, 620});
-        layout->addWidget(splitter, 1);
-
-// شريط التثبيت السريع للمكتبات (pip / .whl / .txt / .dll)
-        QFrame *quickLibBar = new QFrame(card);
-        quickLibBar->setStyleSheet("QFrame { background-color: #131314; border: 1px solid #282A2C; border-radius: 10px; }");
-        QHBoxLayout *libLay = new QHBoxLayout(quickLibBar);
-        libLay->setContentsMargins(12, 8, 12, 8);
-        libLay->setSpacing(8);
-
-        QLabel *libLbl = new QLabel("📦 تثبيت مكتبة ناقصة:", quickLibBar);
-        libLbl->setStyleSheet("color: #FCD34D; font-weight: bold; font-size: 12px; border: none;");
-
-        m_quickPkgInput = new QLineEdit(quickLibBar);
-        m_quickPkgInput->setPlaceholderText("اكتب اسم مكتبة Python أو أكثر (مثال: colorama pyserial capstone)...");
-        connect(m_quickPkgInput, &QLineEdit::returnPressed, this, [this]() { installQuickPythonPackage(); });
-
-        m_quickPipBtn = new QPushButton("⬇️ تثبيت (pip)", quickLibBar);
-        m_quickPipBtn->setProperty("class", "ActionBtn");
-        connect(m_quickPipBtn, &QPushButton::clicked, this, [this]() { installQuickPythonPackage(); });
-
-        QPushButton *whlBtn = new QPushButton("📄 ملف .whl / .txt", quickLibBar);
-        whlBtn->setProperty("class", "SecondaryBtn");
-        connect(whlBtn, &QPushButton::clicked, this, [this]() { installOfflineWheelOrReq(); });
-
-        QPushButton *dllBtn = new QPushButton("🧩 حقن .dll", quickLibBar);
-        dllBtn->setProperty("class", "SecondaryBtn");
-        connect(dllBtn, &QPushButton::clicked, this, [this]() { injectSharedDllFile(); });
-
-        libLay->addWidget(libLbl);
-        libLay->addWidget(m_quickPkgInput, 1);
-        libLay->addWidget(m_quickPipBtn);
-        libLay->addWidget(whlBtn);
-        libLay->addWidget(dllBtn);
-        layout->addWidget(quickLibBar);
-        
-        outer->addWidget(card);
+        m_openFolderBtn->setVisible(false);
+        m_runBtn->setEnabled(false);
     }
 
-    void refreshPluginsList() {
-        auto &reg = LabPluginRegistry::instance();
-        QStringList zipLogs = reg.autoExtractPendingZips();
-        for (const QString &zl : zipLogs) logMsg(zl, zl.startsWith("✔") ? "SUCCESS" : "ERROR");
+    void setPlugin(const LabPluginInfo &p) {
+        m_plugin = p;
+        m_hasPlugin = true;
 
-        m_plugins = reg.scanAllPlugins();
-        filterListDisplay();
-
-        m_statusBanner->setText(QString("✔ تم رصد %1 إضافة جاهزة داخل مجلد Plugins/ (مربوطة تلقائياً بالوكيل الذكي).")
-                                    .arg(m_plugins.size()));
-        m_statusBanner->setStyleSheet("background-color: #0F5223; color: #6DD58C; border-radius: 8px; padding: 7px 14px; font-weight: bold; font-size: 12px;");
-    }
-
-    void filterListDisplay() {
-        QString q = m_searchInput->text().trimmed().toLower();
-        m_listWidget->clear();
-
-        for (int i = 0; i < m_plugins.size(); ++i) {
-            const auto &p = m_plugins[i];
-            if (!q.isEmpty() && !p.name.toLower().contains(q) &&
-                !p.category.toLower().contains(q) && !p.aiDescription.toLower().contains(q)) {
-                continue;
-            }
-            QString icon = (p.runtime == "python") ? "🐍"
-                         : (p.runtime == "powershell") ? "💠"
-                         : (p.runtime == "java") ? "☕"
-                         : (p.runtime == "exe") ? "⚙️" : "📜";
-            QString aiTag = p.aiEnabled ? " [AI]" : "";
-            QListWidgetItem *item = new QListWidgetItem(
-                QString("%1  %2%3\n    التصنيف: %4").arg(icon, p.name, aiTag, p.category),
-                m_listWidget);
-            item->setData(Qt::UserRole, i);
-        }
-
-        if (m_listWidget->count() > 0) {
-            m_listWidget->setCurrentRow(0);
-        } else {
-            m_selectedIndex = -1;
-            m_runBtn->setEnabled(false);
-            m_installDepsBtn->setVisible(false);
-            m_titleLbl->setText("لا توجد إضافات بعد — اضغط (استيراد إضافة) أو (إنشاء مثال)");
-            m_metaLbl->clear();
-            m_inputsScroll->setWidget(new QWidget());
-        }
-    }
-
-    void onPluginSelected() {
-        QListWidgetItem *item = m_listWidget->currentItem();
-        if (!item) {
-            m_selectedIndex = -1;
-            m_runBtn->setEnabled(false);
-            return;
-        }
-        int idx = item->data(Qt::UserRole).toInt();
-        if (idx < 0 || idx >= m_plugins.size()) return;
-        m_selectedIndex = idx;
-
-        const LabPluginInfo &p = m_plugins[idx];
-        m_titleLbl->setText(p.name);
-        m_metaLbl->setText(QString("المعرّف: %1  |  البيئة: %2  |  الخطورة: %3  |  ربط الوكيل AI: %4")
+        QString icon = p.tabIcon.isEmpty() ? LabPluginRegistry::defaultIconForRuntime(p.runtime) : p.tabIcon;
+        m_titleLbl->setText(icon + "  " + p.name);
+        m_metaLbl->setText(QString("المعرّف: %1  |  البيئة: %2  |  الخطورة: %3  |  الوكيل AI: %4  |  تبويب علوي: %5")
                                .arg(p.id, p.runtime.toUpper(), p.risk.toUpper(),
-                                    p.aiEnabled ? "مفعّل ✔" : "معطّل"));
+                                    p.aiEnabled ? "مفعّل ✔" : "معطّل",
+                                    p.asTab ? "مثبّت 📌" : "غير مثبّت"));
         m_descLbl->setText(p.aiDescription);
 
+        m_openFolderBtn->setVisible(QDir(p.pluginDir).exists());
         m_installDepsBtn->setVisible(p.hasRequirements);
         if (p.hasRequirements) {
             m_installDepsBtn->setText(p.depsInstalled
@@ -713,7 +564,29 @@ private:
                 : "🐍 تثبيت مكتبات الإضافة (requirements.txt)");
         }
 
-        // بناء واجهة المدخلات الديناميكية من plugin.json
+        // بناء أزرار التنفيذ السريعة (presets) إن وُجدت في plugin.json
+        clearLayout(m_presetsLay);
+        if (!p.presets.isEmpty()) {
+            m_presetsHost->setVisible(true);
+            for (const auto &act : p.presets) {
+                QPushButton *btn = new QPushButton(act.label, m_presetsHost);
+                if (act.style == "action") btn->setProperty("class", "ActionBtn");
+                else if (act.style == "danger") btn->setProperty("class", "DangerBtn");
+                else btn->setProperty("class", "SecondaryBtn");
+
+                QString presetArgs = act.args;
+                QString presetTitle = p.name + " — " + act.label;
+                connect(btn, &QPushButton::clicked, this, [this, presetArgs, presetTitle]() {
+                    runWithArgs(QProcess::splitCommand(presetArgs), presetTitle);
+                });
+                m_presetsLay->addWidget(btn);
+            }
+            m_presetsLay->addStretch();
+        } else {
+            m_presetsHost->setVisible(false);
+        }
+
+        // بناء واجهة المدخلات الديناميكية
         m_boundFields.clear();
         QWidget *container = new QWidget();
         container->setStyleSheet("background: transparent;");
@@ -722,7 +595,7 @@ private:
         form->setSpacing(10);
 
         if (p.inputs.isEmpty()) {
-            QLabel *noInputs = new QLabel("هذه الإضافة تعمل مباشرة بدون مدخلات إضافية (يمكنك تمرير وسائط اختيارية بالأسفل).", container);
+            QLabel *noInputs = new QLabel("هذه الإضافة تعمل مباشرة بدون مدخلات إلزامية (يمكنك استخدام الأزرار السريعة أو تمرير وسائط بالأسفل).", container);
             noInputs->setStyleSheet("color: #8E918F; border: none;");
             form->addRow(noInputs);
         } else {
@@ -771,19 +644,165 @@ private:
         }
 
         m_inputsScroll->setWidget(container);
-        m_runBtn->setEnabled(!m_activeProc);
+        m_runBtn->setEnabled(!isRunning());
+        if (m_statusBanner) {
+            m_statusBanner->setText("● جاهز لتشغيل: " + p.name);
+        }
     }
 
-    void runSelectedPlugin() {
-        if (m_selectedIndex < 0 || m_selectedIndex >= m_plugins.size()) return;
-        if (m_activeProc && m_activeProc->state() != QProcess::NotRunning) {
-            QMessageBox::information(this, "قيد التنفيذ", "توجد إضافة تعمل حالياً؛ انتظر انتهاءها أو أوقفها أولاً.");
-            return;
+private:
+    struct BoundInputField {
+        PluginInputSpec spec;
+        QLineEdit *lineEdit = nullptr;
+        QComboBox *combo = nullptr;
+        QCheckBox *checkBox = nullptr;
+    };
+
+    LogCallback m_logger;
+    MissingModCallback m_onMissingModule;
+    bool m_standaloneCard = true;
+    bool m_hasPlugin = false;
+    LabPluginInfo m_plugin;
+    QProcess *m_activeProc = nullptr;
+    QList<BoundInputField> m_boundFields;
+
+    QLabel *m_statusBanner = nullptr;
+    QLabel *m_titleLbl = nullptr;
+    QLabel *m_metaLbl = nullptr;
+    QLabel *m_descLbl = nullptr;
+    QWidget *m_presetsHost = nullptr;
+    QHBoxLayout *m_presetsLay = nullptr;
+    QScrollArea *m_inputsScroll = nullptr;
+    QLineEdit *m_extraArgsInput = nullptr;
+    QPushButton *m_runBtn = nullptr;
+    QPushButton *m_installDepsBtn = nullptr;
+    QPushButton *m_openFolderBtn = nullptr;
+    QPushButton *m_stopBtn = nullptr;
+
+    void logMsg(const QString &msg, const QString &level = "INFO") {
+        QString prefix = m_hasPlugin ? ("[Plugin:" + m_plugin.id + "] ") : "[Plugins] ";
+        if (m_logger) m_logger(prefix + msg, level);
+    }
+
+    static void clearLayout(QLayout *lay) {
+        if (!lay) return;
+        QLayoutItem *item = nullptr;
+        while ((item = lay->takeAt(0)) != nullptr) {
+            if (QWidget *w = item->widget()) w->deleteLater();
+            delete item;
+        }
+    }
+
+    void setStatus(const QString &text, bool busy = false, bool isError = false) {
+        m_stopBtn->setEnabled(busy);
+        m_runBtn->setEnabled(!busy && m_hasPlugin);
+        if (!m_statusBanner) return;
+        m_statusBanner->setText(text);
+        if (isError) {
+            m_statusBanner->setStyleSheet("background-color: #3C1919; color: #F2B8B5; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
+        } else if (busy) {
+            m_statusBanner->setStyleSheet("background-color: #3C2F19; color: #FCD34D; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
+        } else {
+            m_statusBanner->setStyleSheet("background-color: #0F5223; color: #6DD58C; border-radius: 8px; padding: 8px 14px; font-weight: bold;");
+        }
+    }
+
+    void buildUi() {
+        QVBoxLayout *outer = new QVBoxLayout(this);
+        outer->setContentsMargins(0, 0, 0, 0);
+
+        QFrame *panel = new QFrame(this);
+        if (m_standaloneCard) {
+            panel->setObjectName("Card");
+        } else {
+            panel->setStyleSheet("QFrame { background-color: #131314; border: 1px solid #282A2C; border-radius: 10px; }");
         }
 
-        const LabPluginInfo &p = m_plugins[m_selectedIndex];
+        QVBoxLayout *lay = new QVBoxLayout(panel);
+        lay->setContentsMargins(16, 14, 16, 14);
+        lay->setSpacing(10);
 
-        // جمع المدخلات من الحقول الديناميكية والتحقق من الإلزامي
+        QHBoxLayout *topRow = new QHBoxLayout();
+        m_titleLbl = new QLabel("اختر إضافة من القائمة لعرض خياراتها وتشغيلها", panel);
+        m_titleLbl->setStyleSheet("font-size: 16px; font-weight: bold; color: #A8C7FA; border: none;");
+
+        m_openFolderBtn = new QPushButton("📂 مجلد الإضافة", panel);
+        m_openFolderBtn->setProperty("class", "SecondaryBtn");
+        m_openFolderBtn->setVisible(false);
+        connect(m_openFolderBtn, &QPushButton::clicked, this, [this]() {
+            if (m_hasPlugin) QDesktopServices::openUrl(QUrl::fromLocalFile(m_plugin.pluginDir));
+        });
+
+        topRow->addWidget(m_titleLbl);
+        topRow->addStretch();
+        topRow->addWidget(m_openFolderBtn);
+        lay->addLayout(topRow);
+
+        m_metaLbl = new QLabel("", panel);
+        m_metaLbl->setStyleSheet("font-size: 12px; color: #FCD34D; border: none;");
+        lay->addWidget(m_metaLbl);
+
+        m_descLbl = new QLabel("", panel);
+        m_descLbl->setWordWrap(true);
+        m_descLbl->setStyleSheet("font-size: 12px; color: #C4C7C5; border: none;");
+        lay->addWidget(m_descLbl);
+
+        if (m_standaloneCard) {
+            m_statusBanner = new QLabel("● جاهز للعمل الفوري", panel);
+            m_statusBanner->setStyleSheet("background-color: #131314; color: #6DD58C; border: 1px solid #282A2C; border-radius: 8px; padding: 7px 14px; font-weight: bold; font-size: 12px;");
+            lay->addWidget(m_statusBanner);
+        }
+
+        // صف الأزرار السريعة (Presets)
+        m_presetsHost = new QWidget(panel);
+        m_presetsHost->setVisible(false);
+        m_presetsLay = new QHBoxLayout(m_presetsHost);
+        m_presetsLay->setContentsMargins(0, 2, 0, 2);
+        m_presetsLay->setSpacing(8);
+        lay->addWidget(m_presetsHost);
+
+        m_inputsScroll = new QScrollArea(panel);
+        m_inputsScroll->setWidgetResizable(true);
+        m_inputsScroll->setFrameShape(QFrame::NoFrame);
+        m_inputsScroll->setStyleSheet("QScrollArea { background: transparent; border: none; }");
+        lay->addWidget(m_inputsScroll, 1);
+
+        QHBoxLayout *extraRow = new QHBoxLayout();
+        QLabel *extraLbl = new QLabel("وسائط إضافية:", panel);
+        extraLbl->setStyleSheet("border: none; color: #C4C7C5;");
+        m_extraArgsInput = new QLineEdit(panel);
+        m_extraArgsInput->setPlaceholderText("اختياري: أي وسائط سطر أوامر إضافية (مثال: --verbose --port COM5)...");
+        extraRow->addWidget(extraLbl);
+        extraRow->addWidget(m_extraArgsInput, 1);
+        lay->addLayout(extraRow);
+
+        QHBoxLayout *btnRow = new QHBoxLayout();
+        m_runBtn = new QPushButton("▶️ تشغيل الإضافة الآن", panel);
+        m_runBtn->setProperty("class", "ActionBtn");
+        m_runBtn->setEnabled(false);
+        connect(m_runBtn, &QPushButton::clicked, this, [this]() { runFromForm(); });
+
+        m_installDepsBtn = new QPushButton("🐍 تثبيت مكتبات الإضافة (requirements.txt)", panel);
+        m_installDepsBtn->setProperty("class", "SecondaryBtn");
+        m_installDepsBtn->setVisible(false);
+        connect(m_installDepsBtn, &QPushButton::clicked, this, [this]() { installDeps(); });
+
+        m_stopBtn = new QPushButton("⏹ إيقاف", panel);
+        m_stopBtn->setProperty("class", "DangerBtn");
+        m_stopBtn->setEnabled(false);
+        connect(m_stopBtn, &QPushButton::clicked, this, [this]() { stopActivePlugin(); });
+
+        btnRow->addWidget(m_runBtn);
+        btnRow->addWidget(m_installDepsBtn);
+        btnRow->addStretch();
+        btnRow->addWidget(m_stopBtn);
+        lay->addLayout(btnRow);
+
+        outer->addWidget(panel);
+    }
+
+    void runFromForm() {
+        if (!m_hasPlugin) return;
         QStringList collectedArgs;
         for (const auto &bf : m_boundFields) {
             if (bf.checkBox) {
@@ -808,70 +827,72 @@ private:
                 }
             }
         }
-
         QString extraStr = m_extraArgsInput->text().trimmed();
         if (!extraStr.isEmpty()) {
             collectedArgs.append(QProcess::splitCommand(extraStr));
         }
+        runWithArgs(collectedArgs, m_plugin.name);
+    }
 
-        // تأكيد أمني للإضافات الحرجة
-        if (p.risk == "critical") {
+    void runWithArgs(const QStringList &argsList, const QString &taskTitle) {
+        if (!m_hasPlugin) return;
+        if (isRunning()) {
+            QMessageBox::information(this, "قيد التنفيذ", "توجد عملية تعمل حالياً في هذه الإضافة؛ انتظر انتهاءها أو أوقفها أولاً.");
+            return;
+        }
+
+        if (m_plugin.risk == "critical") {
             auto ans = QMessageBox::warning(this, "تأكيد إضافة حساسة",
-                "هذه الإضافة مصنّفة كإجراء حرج (Critical):\n\n" + p.name + "\nهل تريد المتابعة والتنفيذ؟",
+                "هذه الإضافة مصنّفة كإجراء حرج (Critical):\n\n" + taskTitle + "\nهل تريد المتابعة والتنفيذ؟",
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (ans != QMessageBox::Yes) return;
         }
 
-        // إذا كانت الإضافة تملك requirements.txt ولم تُثبّت بعد، نثبّتها أولاً ثم نشغّلها
-        if (p.hasRequirements && !p.depsInstalled) {
-            logMsg("⏳ تم رصد requirements.txt للإضافة (" + p.name + ") — جاري تثبيت المكتبات تلقائياً لأول مرة...", "WARN");
-            QString reqPath = p.pluginDir + "/requirements.txt";
+        if (m_plugin.hasRequirements && !m_plugin.depsInstalled) {
+            logMsg("⏳ تم رصد requirements.txt — جاري تثبيت المكتبات تلقائياً لأول مرة...", "WARN");
+            QString reqPath = m_plugin.pluginDir + "/requirements.txt";
             QProcess pip;
             pip.setProcessEnvironment(LabRuntimeManager::instance().buildEnhancedEnvironment());
             pip.start(LabRuntimeManager::instance().pythonExe(),
                       {"-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", "-r", reqPath});
             pip.waitForFinished(120000);
             if (pip.exitCode() == 0) {
-                QFile mark(p.pluginDir + "/.deps_installed");
+                QFile mark(m_plugin.pluginDir + "/.deps_installed");
                 if (mark.open(QIODevice::WriteOnly)) { mark.write("ok"); mark.close(); }
-                m_plugins[m_selectedIndex].depsInstalled = true;
+                m_plugin.depsInstalled = true;
                 logMsg("✔ اكتمل تثبيت مكتبات الإضافة بنجاح.", "SUCCESS");
-            } else {
-                logMsg("⚠ تعذر تثبيت بعض مكتبات requirements.txt: " + QString::fromUtf8(pip.readAllStandardError()).left(300), "WARN");
             }
         }
 
         QString prog;
         QStringList finalArgs;
-        if (!LabPluginRegistry::instance().buildExecutionCommand(p, collectedArgs, prog, finalArgs)) {
-            QMessageBox::warning(this, "خطأ بيئة", "نوع التشغيل غير مدعوم: " + p.runtime);
+        if (!LabPluginRegistry::instance().buildExecutionCommand(m_plugin, argsList, prog, finalArgs)) {
+            QMessageBox::warning(this, "خطأ بيئة", "نوع التشغيل غير مدعوم: " + m_plugin.runtime);
             return;
         }
 
-        startAsyncProcess(prog, finalArgs, p.pluginDir, p.name);
+        launchAsync(prog, finalArgs, m_plugin.pluginDir, taskTitle);
     }
 
-    void installSelectedPluginDeps() {
-        if (m_selectedIndex < 0 || m_selectedIndex >= m_plugins.size()) return;
-        const LabPluginInfo &p = m_plugins[m_selectedIndex];
-        QString reqPath = p.pluginDir + "/requirements.txt";
+    void installDeps() {
+        if (!m_hasPlugin || isRunning()) return;
+        QString reqPath = m_plugin.pluginDir + "/requirements.txt";
         if (!QFile::exists(reqPath)) return;
-
         auto &rm = LabRuntimeManager::instance();
         rm.ensurePythonSiteReady();
-        startAsyncProcess(rm.pythonExe(),
-                          {"-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", "-r", reqPath},
-                          p.pluginDir, "تثبيت مكتبات " + p.name, true, p.pluginDir + "/.deps_installed");
+        launchAsync(rm.pythonExe(),
+                    {"-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", "-r", reqPath},
+                    m_plugin.pluginDir, "تثبيت مكتبات " + m_plugin.name, m_plugin.pluginDir + "/.deps_installed");
     }
 
-    void startAsyncProcess(const QString &program, const QStringList &args,
-                           const QString &workDir, const QString &taskTitle,
-                           bool writeMarkerOnSuccess = false, const QString &markerPath = QString()) {
+    void launchAsync(const QString &program, const QStringList &args,
+                     const QString &workDir, const QString &taskTitle,
+                     const QString &markerPath = QString()) {
         m_activeProc = new QProcess(this);
         m_activeProc->setProcessEnvironment(LabRuntimeManager::instance().buildEnhancedEnvironment());
         if (QDir(workDir).exists()) m_activeProc->setWorkingDirectory(workDir);
 
-        setStatus("⏳ جاري تشغيل الإضافة: " + taskTitle, true, false);
+        setStatus("⏳ جاري تشغيل: " + taskTitle, true, false);
         logMsg("تشغيل [" + taskTitle + "]: " + program + " " + args.join(" "), "INFO");
 
         connect(m_activeProc, &QProcess::readyReadStandardOutput, this, [this]() {
@@ -888,35 +909,324 @@ private:
                 QString clean = l.trimmed();
                 logMsg(clean, "WARN");
                 QRegularExpressionMatch m = modRx.match(clean);
-                if (m.hasMatch() && m_quickPkgInput) {
-                    QString missingMod = m.captured(1);
-                    m_quickPkgInput->setText(missingMod);
-                    logMsg("💡 تم رصد مكتبة ناقصة (" + missingMod + ") وتجهيز اسمها في شريط التثبيت السريع بالأسفل — اضغط (تثبيت pip) مباشرة.", "WARN");
+                if (m.hasMatch() && m_onMissingModule) {
+                    m_onMissingModule(m.captured(1));
                 }
             }
         });
 
         connect(m_activeProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-                [this, taskTitle, writeMarkerOnSuccess, markerPath](int code, QProcess::ExitStatus) {
+                [this, taskTitle, markerPath](int code, QProcess::ExitStatus) {
             if (code == 0) {
-                if (writeMarkerOnSuccess && !markerPath.isEmpty()) {
+                if (!markerPath.isEmpty()) {
                     QFile mark(markerPath);
                     if (mark.open(QIODevice::WriteOnly)) { mark.write("ok"); mark.close(); }
+                    m_plugin.depsInstalled = true;
                 }
-                setStatus("✔ اكتمل تنفيذ الإضافة بنجاح: " + taskTitle, false, false);
+                setStatus("✔ اكتمل التنفيذ بنجاح: " + taskTitle, false, false);
                 logMsg("✔ اكتمل: " + taskTitle, "SUCCESS");
             } else {
-                setStatus("⚠ انتهت الإضافة برمز (" + QString::number(code) + "): " + taskTitle, false, true);
-                logMsg("انتهت الإضافة برمز خروج: " + QString::number(code), "ERROR");
+                setStatus("⚠ انتهى التنفيذ برمز (" + QString::number(code) + "): " + taskTitle, false, true);
+                logMsg("انتهى التنفيذ برمز خروج: " + QString::number(code), "ERROR");
             }
             if (m_activeProc) {
                 m_activeProc->deleteLater();
                 m_activeProc = nullptr;
             }
-            if (writeMarkerOnSuccess) refreshPluginsList();
         });
 
         m_activeProc->start(program, args);
+    }
+};
+
+// ============================================================================
+// 3. واجهة تبويب: مدير الإضافات الديناميكي (PluginManagerPage)
+// ============================================================================
+class PluginManagerPage : public QWidget {
+public:
+    using LogCallback = std::function<void(const QString&, const QString&)>;
+    using PinTabCallback = std::function<void(const LabPluginInfo&)>;
+
+    explicit PluginManagerPage(LogCallback logger, QWidget *parent = nullptr)
+        : QWidget(parent), m_logger(std::move(logger)) {
+        buildUi();
+        refreshPluginsList();
+    }
+
+    ~PluginManagerPage() override {
+        stopActiveJobs();
+    }
+
+    // ربط اختياري مع main.cpp لإنشاء التبويب العلوي فور الضغط على (تثبيت كتبويب علوي) دون إعادة التشغيل
+    void setOnPinTabCallback(PinTabCallback cb) {
+        m_onPinTab = std::move(cb);
+    }
+
+private:
+    LogCallback m_logger;
+    PinTabCallback m_onPinTab;
+    QProcess *m_pipProc = nullptr;
+    QList<LabPluginInfo> m_plugins;
+    int m_selectedIndex = -1;
+
+    QLabel *m_statusBanner = nullptr;
+    QLineEdit *m_searchInput = nullptr;
+    QListWidget *m_listWidget = nullptr;
+    QPushButton *m_pinTabBtn = nullptr;
+    PluginRunnerWidget *m_runner = nullptr;
+
+    QLineEdit *m_quickPkgInput = nullptr;
+    QPushButton *m_quickPipBtn = nullptr;
+
+    void logMsg(const QString &msg, const QString &level = "INFO") {
+        if (m_logger) m_logger("[Plugins] " + msg, level);
+    }
+
+    void stopActiveJobs() {
+        if (m_runner) m_runner->stopActivePlugin();
+        if (m_pipProc && m_pipProc->state() != QProcess::NotRunning) {
+            m_pipProc->kill();
+            m_pipProc->waitForFinished(1500);
+        }
+    }
+
+    void setStatus(const QString &text, bool busy = false, bool isError = false) {
+        m_statusBanner->setText(text);
+        if (m_quickPipBtn) m_quickPipBtn->setEnabled(!busy);
+        if (isError) {
+            m_statusBanner->setStyleSheet("background-color: #3C1919; color: #F2B8B5; border-radius: 8px; padding: 7px 14px; font-weight: bold; font-size: 12px;");
+        } else if (busy) {
+            m_statusBanner->setStyleSheet("background-color: #3C2F19; color: #FCD34D; border-radius: 8px; padding: 7px 14px; font-weight: bold; font-size: 12px;");
+        } else {
+            m_statusBanner->setStyleSheet("background-color: #0F5223; color: #6DD58C; border-radius: 8px; padding: 7px 14px; font-weight: bold; font-size: 12px;");
+        }
+    }
+
+    void buildUi() {
+        QVBoxLayout *outer = new QVBoxLayout(this);
+        outer->setContentsMargins(0, 0, 0, 0);
+
+        QFrame *card = new QFrame(this);
+        card->setObjectName("Card");
+        QVBoxLayout *layout = new QVBoxLayout(card);
+        layout->setContentsMargins(18, 14, 18, 14);
+        layout->setSpacing(10);
+
+        // الشريط العلوي
+        QHBoxLayout *hdr = new QHBoxLayout();
+        QLabel *title = new QLabel("🧩 مدير الإضافات والتبويبات الديناميكية (Drop-In Plugins & Live Tabs)", card);
+        title->setStyleSheet("font-size: 15px; font-weight: bold; color: #E3E3E3;");
+
+        QPushButton *importBtn = new QPushButton("📥 استيراد إضافة (.zip / .py / .ps1 / .exe)", card);
+        importBtn->setProperty("class", "ActionBtn");
+        connect(importBtn, &QPushButton::clicked, this, [this]() { importNewPluginFile(); });
+
+        m_pinTabBtn = new QPushButton("📌 تثبيت كتبويب علوي", card);
+        m_pinTabBtn->setProperty("class", "SecondaryBtn");
+        m_pinTabBtn->setEnabled(false);
+        connect(m_pinTabBtn, &QPushButton::clicked, this, [this]() { toggleSelectedAsTab(); });
+
+        QPushButton *sampleBtn = new QPushButton("✨ إنشاء مثال (كتبويب)", card);
+        sampleBtn->setProperty("class", "SecondaryBtn");
+        connect(sampleBtn, &QPushButton::clicked, this, [this]() { createSamplePluginTemplate(); });
+
+        QPushButton *openDirBtn = new QPushButton("📂 مجلد Plugins", card);
+        openDirBtn->setProperty("class", "SecondaryBtn");
+        connect(openDirBtn, &QPushButton::clicked, this, []() {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(LabPluginRegistry::instance().pluginsRootDir()));
+        });
+
+        QPushButton *refreshBtn = new QPushButton("🔄 تحديث", card);
+        refreshBtn->setProperty("class", "SecondaryBtn");
+        connect(refreshBtn, &QPushButton::clicked, this, [this]() { refreshPluginsList(); });
+
+        hdr->addWidget(title);
+        hdr->addStretch();
+        hdr->addWidget(importBtn);
+        hdr->addWidget(m_pinTabBtn);
+        hdr->addWidget(sampleBtn);
+        hdr->addWidget(openDirBtn);
+        hdr->addWidget(refreshBtn);
+        layout->addLayout(hdr);
+
+        m_statusBanner = new QLabel("● ضع أي سكربت أو ملف .zip أو مجلد يحتوي على plugin.json داخل Plugins/ ثم اضغط (تحديث).", card);
+        m_statusBanner->setStyleSheet("background-color: #131314; color: #A8C7FA; border: 1px solid #282A2C; border-radius: 8px; padding: 7px 14px; font-weight: bold; font-size: 12px;");
+        layout->addWidget(m_statusBanner);
+
+        QSplitter *splitter = new QSplitter(Qt::Horizontal, card);
+
+        // القائمة والبحث
+        QWidget *leftPane = new QWidget(splitter);
+        QVBoxLayout *leftLay = new QVBoxLayout(leftPane);
+        leftLay->setContentsMargins(0, 0, 0, 0);
+        leftLay->setSpacing(8);
+
+        m_searchInput = new QLineEdit(leftPane);
+        m_searchInput->setPlaceholderText("🔍 بحث في الإضافات...");
+        connect(m_searchInput, &QLineEdit::textChanged, this, [this]() { filterListDisplay(); });
+        leftLay->addWidget(m_searchInput);
+
+        m_listWidget = new QListWidget(leftPane);
+        m_listWidget->setStyleSheet(R"CSS(
+            QListWidget {
+                background-color: #131314;
+                border: 1px solid #282A2C;
+                border-radius: 10px;
+                color: #E3E3E3;
+                padding: 5px;
+                font-size: 13px;
+            }
+            QListWidget::item {
+                padding: 9px 10px;
+                border-radius: 8px;
+                margin-bottom: 3px;
+            }
+            QListWidget::item:selected {
+                background-color: #004A77;
+                color: #C2E7FF;
+                font-weight: bold;
+            }
+            QListWidget::item:hover {
+                background-color: #282A2C;
+            }
+        )CSS");
+        connect(m_listWidget, &QListWidget::currentRowChanged, this, [this](int) { onPluginSelected(); });
+        leftLay->addWidget(m_listWidget, 1);
+
+        // لوحة التشغيل الموحدة
+        m_runner = new PluginRunnerWidget(m_logger, false, splitter);
+        m_runner->setOnMissingModuleCallback([this](const QString &missingMod) {
+            if (m_quickPkgInput) {
+                m_quickPkgInput->setText(missingMod);
+                logMsg("💡 تم رصد مكتبة ناقصة (" + missingMod + ") وتجهيزها في شريط التثبيت السريع بالأسفل.", "WARN");
+            }
+        });
+
+        splitter->addWidget(leftPane);
+        splitter->addWidget(m_runner);
+        splitter->setSizes({290, 620});
+        layout->addWidget(splitter, 1);
+
+        // شريط التثبيت السريع للمكتبات (pip / .whl / .txt / .dll)
+        QFrame *quickLibBar = new QFrame(card);
+        quickLibBar->setStyleSheet("QFrame { background-color: #131314; border: 1px solid #282A2C; border-radius: 10px; }");
+        QHBoxLayout *libLay = new QHBoxLayout(quickLibBar);
+        libLay->setContentsMargins(12, 8, 12, 8);
+        libLay->setSpacing(8);
+
+        QLabel *libLbl = new QLabel("📦 تثبيت مكتبة ناقصة:", quickLibBar);
+        libLbl->setStyleSheet("color: #FCD34D; font-weight: bold; font-size: 12px; border: none;");
+
+        m_quickPkgInput = new QLineEdit(quickLibBar);
+        m_quickPkgInput->setPlaceholderText("اكتب اسم مكتبة Python أو أكثر (مثال: pyusb pyserial capstone)...");
+        connect(m_quickPkgInput, &QLineEdit::returnPressed, this, [this]() { installQuickPythonPackage(); });
+
+        m_quickPipBtn = new QPushButton("⬇️ تثبيت (pip)", quickLibBar);
+        m_quickPipBtn->setProperty("class", "ActionBtn");
+        connect(m_quickPipBtn, &QPushButton::clicked, this, [this]() { installQuickPythonPackage(); });
+
+        QPushButton *whlBtn = new QPushButton("📄 ملف .whl / .txt", quickLibBar);
+        whlBtn->setProperty("class", "SecondaryBtn");
+        connect(whlBtn, &QPushButton::clicked, this, [this]() { installOfflineWheelOrReq(); });
+
+        QPushButton *dllBtn = new QPushButton("🧩 حقن .dll", quickLibBar);
+        dllBtn->setProperty("class", "SecondaryBtn");
+        connect(dllBtn, &QPushButton::clicked, this, [this]() { injectSharedDllFile(); });
+
+        libLay->addWidget(libLbl);
+        libLay->addWidget(m_quickPkgInput, 1);
+        libLay->addWidget(m_quickPipBtn);
+        libLay->addWidget(whlBtn);
+        libLay->addWidget(dllBtn);
+        layout->addWidget(quickLibBar);
+
+        outer->addWidget(card);
+    }
+
+    void refreshPluginsList() {
+        auto &reg = LabPluginRegistry::instance();
+        QStringList zipLogs = reg.autoExtractPendingZips();
+        for (const QString &zl : zipLogs) logMsg(zl, zl.startsWith("✔") ? "SUCCESS" : "ERROR");
+
+        m_plugins = reg.scanAllPlugins();
+        filterListDisplay();
+
+        int tabCount = 0;
+        for (const auto &p : m_plugins) if (p.asTab) ++tabCount;
+
+        setStatus(QString("✔ تم رصد %1 إضافة داخل Plugins/ (%2 منها مثبّتة كتبويب علوي، وكلها مربوطة بالوكيل الذكي).")
+                      .arg(m_plugins.size()).arg(tabCount), false, false);
+    }
+
+    void filterListDisplay() {
+        QString q = m_searchInput->text().trimmed().toLower();
+        m_listWidget->clear();
+
+        for (int i = 0; i < m_plugins.size(); ++i) {
+            const auto &p = m_plugins[i];
+            if (!q.isEmpty() && !p.name.toLower().contains(q) &&
+                !p.category.toLower().contains(q) && !p.aiDescription.toLower().contains(q)) {
+                continue;
+            }
+            QString icon = p.tabIcon.isEmpty() ? LabPluginRegistry::defaultIconForRuntime(p.runtime) : p.tabIcon;
+            QString tags;
+            if (p.asTab) tags += " [📌تبويب]";
+            if (p.aiEnabled) tags += " [AI]";
+            QListWidgetItem *item = new QListWidgetItem(
+                QString("%1  %2%3\n    التصنيف: %4").arg(icon, p.name, tags, p.category),
+                m_listWidget);
+            item->setData(Qt::UserRole, i);
+        }
+
+        if (m_listWidget->count() > 0) {
+            m_listWidget->setCurrentRow(0);
+        } else {
+            m_selectedIndex = -1;
+            m_pinTabBtn->setEnabled(false);
+            m_runner->clearPlugin();
+        }
+    }
+
+    void onPluginSelected() {
+        QListWidgetItem *item = m_listWidget->currentItem();
+        if (!item) {
+            m_selectedIndex = -1;
+            m_pinTabBtn->setEnabled(false);
+            m_runner->clearPlugin();
+            return;
+        }
+        int idx = item->data(Qt::UserRole).toInt();
+        if (idx < 0 || idx >= m_plugins.size()) return;
+        m_selectedIndex = idx;
+
+        const LabPluginInfo &p = m_plugins[idx];
+        m_runner->setPlugin(p);
+        m_pinTabBtn->setEnabled(true);
+        m_pinTabBtn->setText(p.asTab ? "📍 إلغاء التثبيت من الأعلى" : "📌 تثبيت كتبويب علوي");
+    }
+
+    void toggleSelectedAsTab() {
+        if (m_selectedIndex < 0 || m_selectedIndex >= m_plugins.size()) return;
+        LabPluginInfo &p = m_plugins[m_selectedIndex];
+        bool newState = !p.asTab;
+
+        if (!LabPluginRegistry::instance().setPluginAsTab(p, newState)) {
+            QMessageBox::warning(this, "تعذر الحفظ", "لم يتمكن البرنامج من كتابة ملف plugin.json لهذه الإضافة.");
+            return;
+        }
+
+        logMsg(newState
+            ? ("📌 تم تثبيت الإضافة كتبويب علوي مستقل: " + p.name)
+            : ("📍 تم إلغاء التبويب العلوي للإضافة (سيُخفى عند إعادة التشغيل): " + p.name), "SUCCESS");
+
+        if (newState && m_onPinTab) {
+            m_onPinTab(p);
+        } else if (newState) {
+            QMessageBox::information(this, "تم التثبيت بنجاح",
+                "تم تفعيل التبويب المستقل في plugin.json؛ سيظهر التبويب الجديد في الشريط العلوي عند إعادة تشغيل الأداة.");
+        }
+
+        refreshPluginsList();
     }
 
     void importNewPluginFile() {
@@ -945,13 +1255,22 @@ private:
         if (mf.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
             QString json = R"JSON({
   "id": "device_quick_audit",
-  "name": "فحص سريع لمعلومات الجهاز (مثال إضافة)",
+  "name": "فحص سريع لمعلومات الجهاز",
   "category": "تشخيص سريع",
   "runtime": "python",
   "entry": "audit.py",
   "risk": "safe",
   "ai_enabled": true,
-  "ai_description": "إضافة مثال تقرأ معلومات الموديل والإصدار وحالة البطارية والشبكة عبر ADB في خطوة واحدة.",
+  "ai_description": "إضافة تقرأ معلومات الموديل والإصدار وحالة البطارية والشبكة عبر ADB في خطوة واحدة.",
+  "as_tab": true,
+  "tab_title": "فحص سريع",
+  "tab_icon": "🩺",
+  "tab_color": "#0EA5E9",
+  "presets": [
+    { "label": "⚡ فحص شامل", "args": "--section all", "style": "action" },
+    { "label": "🔋 البطارية فقط", "args": "--section battery", "style": "secondary" },
+    { "label": "📶 الشبكة فقط", "args": "--section network", "style": "secondary" }
+  ],
   "inputs": [
     {
       "key": "--section",
@@ -1009,53 +1328,84 @@ print("=== Done ===")
             pf.close();
         }
 
-        logMsg("✨ تم إنشاء الإضافة التجريبية في: " + dirPath, "SUCCESS");
+        logMsg("✨ تم إنشاء الإضافة التجريبية (مع تفعيل التبويب العلوي) في: " + dirPath, "SUCCESS");
         refreshPluginsList();
-    }
-    
-    void installQuickPythonPackage() {
-        if (m_activeProc && m_activeProc->state() != QProcess::NotRunning) {
-            QMessageBox::information(this, "قيد التنفيذ", "انتظر انتهاء العملية الجارية قبل تثبيت مكتبة جديدة.");
-            return;
-        }
-        QString raw = m_quickPkgInput->text().trimmed();
-        if (raw.isEmpty()) {
-            QMessageBox::warning(this, "تنبيه", "اكتب اسم المكتبة المطلوبة أولاً (مثال: colorama).");
-            return;
-        }
 
+        LabPluginInfo created;
+        if (m_onPinTab && LabPluginRegistry::instance().findById("device_quick_audit", created)) {
+            m_onPinTab(created);
+        }
+    }
+
+    void runPipAsync(const QStringList &args, const QString &workDir, const QString &taskTitle) {
+        if (m_pipProc && m_pipProc->state() != QProcess::NotRunning) {
+            QMessageBox::information(this, "قيد التنفيذ", "توجد عملية تثبيت جارية حالياً؛ يرجى الانتظار.");
+            return;
+        }
         auto &rm = LabRuntimeManager::instance();
         rm.ensurePythonSiteReady();
-        QStringList args = {"-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", "--no-build-isolation"};
-        args.append(QProcess::splitCommand(raw));
 
-        startAsyncProcess(rm.pythonExe(), args,
-                          QFileInfo(rm.pythonExe()).absolutePath(),
-                          "تثبيت مكتبة Python: " + raw);
+        m_pipProc = new QProcess(this);
+        m_pipProc->setProcessEnvironment(rm.buildEnhancedEnvironment());
+        if (QDir(workDir).exists()) m_pipProc->setWorkingDirectory(workDir);
+        m_pipProc->setProcessChannelMode(QProcess::MergedChannels);
+
+        setStatus("⏳ جاري: " + taskTitle, true, false);
+        logMsg("تشغيل pip: " + args.join(" "), "INFO");
+
+        connect(m_pipProc, &QProcess::readyReadStandardOutput, this, [this]() {
+            if (!m_pipProc) return;
+            QString out = QString::fromUtf8(m_pipProc->readAllStandardOutput()).trimmed();
+            for (const QString &l : out.split('\n', Qt::SkipEmptyParts)) logMsg(l.trimmed(), "OUTPUT");
+        });
+
+        connect(m_pipProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                [this, taskTitle](int code, QProcess::ExitStatus) {
+            setStatus(code == 0 ? ("✔ اكتمل بنجاح: " + taskTitle) : ("⚠ انتهى برمز (" + QString::number(code) + "): " + taskTitle),
+                      false, code != 0);
+            logMsg(code == 0 ? ("✔ اكتمل: " + taskTitle) : ("✖ فشل برمز: " + QString::number(code)),
+                   code == 0 ? "SUCCESS" : "ERROR");
+            if (m_pipProc) { m_pipProc->deleteLater(); m_pipProc = nullptr; }
+        });
+
+        m_pipProc->start(rm.pythonExe(), args);
+    }
+
+    void installQuickPythonPackage() {
+        QString raw = m_quickPkgInput->text().trimmed();
+        if (raw.isEmpty()) {
+            QMessageBox::warning(this, "تنبيه", "اكتب اسم المكتبة المطلوبة أولاً (مثال: pyusb pyserial).");
+            return;
+        }
+        auto &rm = LabRuntimeManager::instance();
+        QStringList args = {"-m", "pip", "install", "--no-warn-script-location", "--prefer-binary"};
+        args.append(QProcess::splitCommand(raw));
+        runPipAsync(args, QFileInfo(rm.pythonExe()).absolutePath(), "تثبيت مكتبة Python: " + raw);
     }
 
     void installOfflineWheelOrReq() {
-        if (m_activeProc && m_activeProc->state() != QProcess::NotRunning) {
-            QMessageBox::information(this, "قيد التنفيذ", "انتظر انتهاء العملية الجارية أولاً.");
-            return;
-        }
         QString file = QFileDialog::getOpenFileName(
             this, "اختر ملف مكتبة (.whl / .tar.gz / requirements.txt)",
             "", "Python Packages (*.whl *.tar.gz *.txt);;All Files (*.*)");
         if (file.isEmpty()) return;
 
         auto &rm = LabRuntimeManager::instance();
-        rm.ensurePythonSiteReady();
-        QStringList args = {"-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", "--no-build-isolation"};
-        if (file.endsWith(".txt", Qt::CaseInsensitive)) {
-            args << "-r" << file;
+        QString sitePkgs = QFileInfo(rm.pythonExe()).absolutePath() + "/Lib/site-packages";
+        QDir().mkpath(sitePkgs);
+
+        QStringList args;
+        if (file.endsWith(".whl", Qt::CaseInsensitive)) {
+            // تثبيت أوفلاين قسري داخل بيئة الأداة لمنع تجاهل الحزم المثبتة أو الناقصة
+            args = {"-m", "pip", "install", "--no-warn-script-location",
+                    "--no-index", "--no-deps", "--force-reinstall", "--target", sitePkgs, file};
+        } else if (file.endsWith(".txt", Qt::CaseInsensitive)) {
+            args = {"-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", "-r", file};
         } else {
-            args << file;
+            args = {"-m", "pip", "install", "--no-warn-script-location",
+                    "--no-index", "--no-deps", "--force-reinstall", file};
         }
 
-        startAsyncProcess(rm.pythonExe(), args,
-                          QFileInfo(file).absolutePath(),
-                          "تثبيت محلي: " + QFileInfo(file).fileName());
+        runPipAsync(args, QFileInfo(file).absolutePath(), "تثبيت محلي: " + QFileInfo(file).fileName());
     }
 
     void injectSharedDllFile() {
