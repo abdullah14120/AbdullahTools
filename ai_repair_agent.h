@@ -207,7 +207,7 @@ private:
         connect(providerCombo, &QComboBox::currentIndexChanged, this, [this]() { onProviderChanged(); });
 
         baseUrlInput = new QLineEdit(card);
-        baseUrlInput->setPlaceholderText("Base URL (مثال: http://localhost:11434/v1/chat/completions أو [https://api.deepseek.com/chat/completions](https://api.deepseek.com/chat/completions))");
+        baseUrlInput->setPlaceholderText("Base URL (مثال: http://localhost:11434/v1/chat/completions أو https://api.deepseek.com/chat/completions)");
 
         apiKeyInput = new QLineEdit(card);
         apiKeyInput->setEchoMode(QLineEdit::Password);
@@ -221,7 +221,7 @@ private:
         QHBoxLayout *cfgRow2 = new QHBoxLayout();
         modelCombo = new QComboBox(card);
         modelCombo->setEditable(true);
-        modelCombo->addItems({"gemini-2.5-flash", "gemini-2.5-pro", "deepseek-chat", "qwen2.5:14b", "gpt-4o-mini"});
+        modelCombo->addItems({"gemini-4-hydrogen", "gemini-2.5-pro", "deepseek-chat", "qwen2.5:14b", "gpt-4o-mini"});
         modelCombo->setFixedWidth(185);
 
         modeCombo = new QComboBox(card);
@@ -388,7 +388,7 @@ private:
             if (baseUrlInput->text().trimmed().isEmpty()) {
                 baseUrlInput->setText("http://localhost:11434/v1/chat/completions");
             }
-            baseUrlInput->setPlaceholderText("مثال: [https://api.deepseek.com/chat/completions](https://api.deepseek.com/chat/completions) أو http://localhost:11434/v1/chat/completions");
+            baseUrlInput->setPlaceholderText("مثال: https://api.deepseek.com/chat/completions أو http://localhost:11434/v1/chat/completions");
         }
     }
 
@@ -479,7 +479,11 @@ foreach ($d in $items) {
         providerCombo->setCurrentIndex(s.value("provider_idx", 0).toInt());
         baseUrlInput->setText(s.value("openai_base_url", "http://localhost:11434/v1/chat/completions").toString());
         apiKeyInput->setText(s.value("gemini_api_key", "").toString());
-        modelCombo->setCurrentText(s.value("gemini_model", "gemini-2.5-flash").toString());
+
+        QString savedModel = s.value("gemini_model", "gemini-4-hydrogen").toString().trimmed();
+        if (savedModel.isEmpty() || savedModel == "gemini-2.5-flash") savedModel = "gemini-4-hydrogen";
+        modelCombo->setCurrentText(savedModel);
+
         modeCombo->setCurrentIndex(s.value("repair_mode", 1).toInt());
         chkAutoDiagnoseOnPlug->setChecked(s.value("auto_diagnose_on_plug", false).toBool());
         onProviderChanged();
@@ -586,7 +590,8 @@ foreach ($d in $items) {
             if (a.startsWith("printgpt") || a.startsWith("r ") || a == "reset") return RiskLevel::SafeRead;
             return RiskLevel::CriticalDestructive;
         }
-if (toolName == "run_plugin") {
+
+        if (toolName == "run_plugin") {
             LabPluginInfo pInfo;
             if (LabPluginRegistry::instance().findById(args.value("plugin_id").toString(), pInfo)) {
                 if (pInfo.risk == "safe") return RiskLevel::SafeRead;
@@ -594,7 +599,7 @@ if (toolName == "run_plugin") {
             }
             return RiskLevel::ModerateRepair;
         }
-        
+
         QString cmd;
         if (toolName == "run_adb_command") cmd = args.value("args").toString().toLower().trimmed();
         else if (toolName == "run_fastboot_command") cmd = args.value("args").toString().toLower().trimmed();
@@ -643,7 +648,7 @@ if (toolName == "run_plugin") {
         return RiskLevel::ModerateRepair;
     }
 
-    // --- تعريف الأدوات الـ 13 (صيغة موحدة تُحوّل لـ Gemini و OpenAI) ---
+    // --- تعريف الأدوات (صيغة موحدة تُحوّل لـ Gemini و OpenAI) ---
     QJsonArray buildUnifiedToolDeclarations(bool openAiLowerTypes) const {
         auto t = [openAiLowerTypes](const QString &upper) {
             return openAiLowerTypes ? upper.toLower() : upper;
@@ -761,14 +766,14 @@ if (toolName == "run_plugin") {
                 {"solution_steps", prop("STRING", "Verified repair steps/commands that solved it.")}
             }, {"title", "symptom", "solution_steps"}));
 
-decls.append(makeTool("run_plugin",
+        decls.append(makeTool("run_plugin",
             "Runs a dynamically installed user plugin from Plugins/ by its plugin_id with optional CLI arguments.",
             QJsonObject{
                 {"plugin_id", prop("STRING", "Exact plugin_id listed in the Plugins section of the system prompt.")},
                 {"args", prop("STRING", "Optional CLI arguments string (e.g. '--section battery').")},
                 {"reason", prop("STRING", "Short Arabic explanation.")}
             }, {"plugin_id", "reason"}));
-            
+
         return decls;
     }
 
@@ -851,10 +856,14 @@ decls.append(makeTool("run_plugin",
     // --- إرسال الطلب إلى Gemini API (يدعم Vision + Function Calling) ---
     void sendGeminiRequest() {
         QString apiKey = apiKeyInput->text().trimmed();
-        QString model = modelCombo->currentText().trimmed();
-        if (model.isEmpty()) model = "gemini-2.5-flash";
+        apiKey.remove(QRegularExpression("\\s+"));
 
-        QString urlStr = QString("[https://generativelanguage.googleapis.com/v1beta/models/%1:generateContent?key=%2](https://generativelanguage.googleapis.com/v1beta/models/%1:generateContent?key=%2)")
+        QString model = modelCombo->currentText().trimmed();
+        model.remove(QRegularExpression("\\s+"));
+        if (model.startsWith("models/")) model = model.mid(7);
+        if (model.isEmpty()) model = "gemini-4-hydrogen";
+
+        QString urlStr = QString("https://generativelanguage.googleapis.com/v1beta/models/%1:generateContent?key=%2")
                              .arg(model, apiKey);
 
         QJsonObject body;
@@ -927,6 +936,7 @@ decls.append(makeTool("run_plugin",
     // --- إرسال الطلب إلى OpenAI-Compatible API (DeepSeek / OpenRouter / Groq / Ollama) ---
     void sendOpenAiCompatibleRequest() {
         QString urlStr = baseUrlInput->text().trimmed();
+        urlStr.remove(QRegularExpression("\\s+"));
         if (urlStr.isEmpty()) urlStr = "http://localhost:11434/v1/chat/completions";
 
         QJsonArray msgs;
@@ -947,6 +957,7 @@ decls.append(makeTool("run_plugin",
         QNetworkRequest req{QUrl(urlStr)};
         req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
         QString key = apiKeyInput->text().trimmed();
+        key.remove(QRegularExpression("\\s+"));
         if (!key.isEmpty()) {
             req.setRawHeader("Authorization", ("Bearer " + key).toUtf8());
         }
@@ -1121,7 +1132,7 @@ decls.append(makeTool("run_plugin",
         if (c.name == "uad_lookup_and_manage") return QString("UAD %1 %2").arg(c.args.value("action").toString(), c.args.value("package").toString());
         if (c.name == "extract_payload_or_abe") return QString("%1 -> %2").arg(c.args.value("engine").toString(), c.args.value("input_path").toString());
         if (c.name == "save_repair_playbook") return "save_repair_playbook(" + c.args.value("title").toString() + ")";
-        if (c.name == "run_plugin") return QString("plugin[%1] %2").arg(c.args.value("plugin_id").toString(), c.args.value("args").toString()); // <-- الإضافة هنا
+        if (c.name == "run_plugin") return QString("plugin[%1] %2").arg(c.args.value("plugin_id").toString(), c.args.value("args").toString());
         return c.name;
     }
 
@@ -1146,7 +1157,7 @@ decls.append(makeTool("run_plugin",
         else if (call.name == "extract_payload_or_abe") output = execPayloadOrAbe(call.args);
         else if (call.name == "save_repair_playbook") output = execSavePlaybook(call.args);
         else if (call.name == "run_plugin") output = LabPluginRegistry::instance().executePluginSync(
-            call.args.value("plugin_id").toString(), call.args.value("args").toString()); // <-- الإضافة هنا
+            call.args.value("plugin_id").toString(), call.args.value("args").toString());
         else output = "ERROR: Unknown tool " + call.name;
 
         if (output.size() > 12000) {
